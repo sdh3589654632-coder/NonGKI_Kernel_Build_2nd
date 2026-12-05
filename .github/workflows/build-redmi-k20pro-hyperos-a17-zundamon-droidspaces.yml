@@ -35,11 +35,11 @@ env:
   DEFCONFIG_ORIGIN_IMAGE: ""
   DEFCONFIG_FROM_BOOT: false
 
-  KERNELSU_SOURCE : ""
-  KERNELSU_BRANCH : ""
+  KERNELSU_SOURCE : "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/tags/v4.2.0-rc3/kernel/setup.sh"
+  KERNELSU_BRANCH : "v4.2.0-rc3"   # commit 239e1e88 -> KSU_VERSION=35171
 
-  KERNELSU_AUTO_GET : "true"
-  KERNELSU_AUTO_FORK : "bakasu"
+  KERNELSU_AUTO_GET : "false"  # 固定 BakaSU 版本，见 KERNELSU_SOURCE
+  # KERNELSU_AUTO_FORK 不使用（改走 KERNELSU_SOURCE 固定版本）
 
   SUSFS_ENABLE : true
   SUSFS_FIXED : true
