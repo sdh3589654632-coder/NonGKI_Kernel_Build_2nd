@@ -1,15 +1,17 @@
 name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, Droidspaces)
 
-# 包2: SUSFS 2.4.0 + NoMount + BTF + DroidSpaces (含新挂载接口)
-# 与上游差异: NOMOUNT_ENABLE 改为 true
-# 注意: 使用 zundamon-evo-mountapi 分支 (带 5.2 新挂载接口)
+# 包2: SUSFS 2.4.0 + NoMount + BTF + DroidSpaces
+# 内核分支 zundamon-evo-mountapi (含 5.2 新挂载接口)
+# 包含本地修复:
+#   1. susfs_run_sus_path_loop 的 SRCU 锁内 kern_path 问题 (睡死)
+#   2. susfs_extra_works 未初始化竞态 (卡第二屏)
+# 与上游差异: NOMOUNT_ENABLE=true, 新增 Apply local SUSFS fixes 步骤
 
 on:
   workflow_call:
   workflow_dispatch:
 
 env:
-  # Device env
   DEVICE_NAME : "redmi_k20_pro"
   DEVICE_CODENAME : "raphael"
 
@@ -116,6 +118,33 @@ jobs:
 
       - name: Patch for no-kprobe
         uses: ./.github/workflows/patch-no-kprobe
+
+      # ===== 本地修复开始 =====
+      - name: Apply local SUSFS fixes (sleep-of-death + init race)
+        shell: bash
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE
+          echo "=========================================="
+          echo " 应用本地 SUSFS 修复"
+          echo "=========================================="
+
+          if [ ! -f susfs-death-fix.sh ]; then
+            echo "ERROR: 仓库根目录缺少 susfs-death-fix.sh"
+            exit 1
+          fi
+
+          cd $GITHUB_WORKSPACE/device_kernel
+          bash $GITHUB_WORKSPACE/susfs-death-fix.sh .
+
+          echo ""
+          echo "=== 修复验证 ==="
+          grep -c 'susfs_reflag_sus_path_one' fs/susfs.c      | xargs echo "  susfs_reflag_sus_path_one (期望 2):"
+          grep -c 'susfs_extra_works_ready' fs/susfs.c        | xargs echo "  ready in susfs.c (期望 2):"
+          grep -c 'susfs_extra_works_ready' KernelSU/kernel/hook/setuid_hook.c 2>/dev/null | xargs echo "  ready in setuid_hook (期望 2):"
+          grep -c 'susfs_extra_works_ready' KernelSU/kernel/feature/kernel_umount.c 2>/dev/null | xargs echo "  ready in kernel_umount (期望 2):"
+          echo "=========================================="
+      # ===== 本地修复结束 =====
 
       - name: Extra Kernel Options
         run: |
