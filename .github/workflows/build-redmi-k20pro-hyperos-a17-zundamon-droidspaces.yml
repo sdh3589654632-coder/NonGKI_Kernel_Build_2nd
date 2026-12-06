@@ -170,58 +170,6 @@ jobs:
         uses: ./.github/workflows/patch-vpnhide
 
 
-      # ===== 启用 BTF（低内存版）开始 =====
-      # 上游 build-process 只读 defconfig，从不写 CONFIG_DEBUG_INFO_BTF。
-      # 这里追加 BTF 所需的配置，并压低 DWARF 体积以适配 16GB runner。
-      - name: Enable BTF (low-memory mode)
-        shell: bash
-        run: |
-          set -e
-          cd $GITHUB_WORKSPACE/device_kernel
-
-          DEFCONFIG=arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}
-
-          echo "=========================================="
-          echo " Enable BTF (16GB runner optimized)"
-          echo "=========================================="
-
-          # 释放 ccache 占用的内存与磁盘
-          ccache -C >/dev/null 2>&1 || true
-          ccache -z >/dev/null 2>&1 || true
-
-          # BTF 前置依赖 + 开关
-          add_cfg() {
-            local k="$1"
-            grep -q "^${k}=" "$DEFCONFIG" || echo "${k}" >> "$DEFCONFIG"
-          }
-          add_cfg 'CONFIG_DEBUG_KERNEL=y'
-          add_cfg 'CONFIG_DEBUG_INFO=y'
-          add_cfg 'CONFIG_DEBUG_INFO_BTF=y'
-
-          # 移除会加大 DWARF 或对 clang 无效的项
-          for k in CONFIG_DEBUG_INFO_REDUCED                    CONFIG_DEBUG_INFO_SPLIT                    CONFIG_DEBUG_INFO_NONE                    CONFIG_DEBUG_INFO_DWARF4                    CONFIG_DEBUG_INFO_DWARF5                    CONFIG_KCFLAGS; do
-            sed -i "/^${k}=/d" "$DEFCONFIG"
-          done
-
-          # 只去掉行号表和宏调试信息，类型与函数信息（BTF 需要的）保留
-          echo 'CONFIG_KCFLAGS="-gno-inline-line-tables -fno-debug-macro"' >> "$DEFCONFIG"
-
-          echo "--- defconfig 相关项 ---"
-          grep -E 'CONFIG_DEBUG_(KERNEL|INFO)|CONFIG_KCFLAGS' "$DEFCONFIG" || true
-          echo "------------------------"
-
-          # pahole
-          if ! command -v pahole >/dev/null 2>&1; then
-            echo "Installing pahole..."
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq dwarves
-          fi
-          echo "pahole: $(pahole --version 2>/dev/null || echo MISSING)"
-          echo "nproc : $(nproc)"
-          free -h
-          df -h "$GITHUB_WORKSPACE" | tail -1
-      # ===== 启用 BTF（低内存版）结束 =====
-
       - name: Build Process
         uses: ./.github/workflows/build-process
 
