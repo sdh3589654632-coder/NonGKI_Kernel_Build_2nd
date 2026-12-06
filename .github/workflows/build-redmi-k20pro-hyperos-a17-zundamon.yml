@@ -168,11 +168,11 @@ jobs:
       - name: Patch Kernel of VPNHide
         uses: ./.github/workflows/patch-vpnhide
 
-      # ===== 启用 BTF 开始 =====
-      # 上游 build-process 只读 defconfig，从不写 CONFIG_DEBUG_INFO_BTF，
-      # 导致内核没有 .BTF 段、/sys/kernel/btf/vmlinux 不存在。
-      # 这里直接往 defconfig 里追加，Build Process 读取时会带上。
-      - name: Enable BTF (CONFIG_DEBUG_INFO_BTF)
+
+      # ===== 启用 BTF（低内存版）开始 =====
+      # 上游 build-process 只读 defconfig，从不写 CONFIG_DEBUG_INFO_BTF。
+      # 这里追加 BTF 所需的配置，并压低 DWARF 体积以适配 16GB runner。
+      - name: Enable BTF (low-memory mode)
         shell: bash
         run: |
           set -e
@@ -181,31 +181,45 @@ jobs:
           DEFCONFIG=arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}
 
           echo "=========================================="
-          echo " 启用 BTF 支持"
+          echo " Enable BTF (16GB runner optimized)"
           echo "=========================================="
 
-          # DEBUG_INFO_BTF 依赖 DEBUG_INFO，且 DEBUG_KERNEL 必须开启
-          grep -q '^CONFIG_DEBUG_KERNEL=y' "$DEFCONFIG" || echo 'CONFIG_DEBUG_KERNEL=y' >> "$DEFCONFIG"
-          grep -q '^CONFIG_DEBUG_INFO=y' "$DEFCONFIG" || echo 'CONFIG_DEBUG_INFO=y' >> "$DEFCONFIG"
-          grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$DEFCONFIG" || echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$DEFCONFIG"
+          # 释放 ccache 占用的内存与磁盘
+          ccache -C >/dev/null 2>&1 || true
+          ccache -z >/dev/null 2>&1 || true
 
-          # 显式关掉会增大 DWARF / 干扰 BTF 的选项
-          sed -i '/^CONFIG_DEBUG_INFO_REDUCED=/d' "$DEFCONFIG"
-          sed -i '/^CONFIG_DEBUG_INFO_SPLIT=/d' "$DEFCONFIG"
-          sed -i '/^CONFIG_DEBUG_INFO_NONE=/d' "$DEFCONFIG"
+          # BTF 前置依赖 + 开关
+          add_cfg() {
+            local k="$1"
+            grep -q "^${k}=" "$DEFCONFIG" || echo "${k}" >> "$DEFCONFIG"
+          }
+          add_cfg 'CONFIG_DEBUG_KERNEL=y'
+          add_cfg 'CONFIG_DEBUG_INFO=y'
+          add_cfg 'CONFIG_DEBUG_INFO_BTF=y'
 
-          echo "defconfig 中的 BTF 相关项:"
-          grep -E 'CONFIG_DEBUG_(KERNEL|INFO)' "$DEFCONFIG" || true
-          echo "=========================================="
+          # 移除会加大 DWARF 或对 clang 无效的项
+          for k in CONFIG_DEBUG_INFO_REDUCED                    CONFIG_DEBUG_INFO_SPLIT                    CONFIG_DEBUG_INFO_NONE                    CONFIG_DEBUG_INFO_DWARF4                    CONFIG_DEBUG_INFO_DWARF5                    CONFIG_KCFLAGS; do
+            sed -i "/^${k}=/d" "$DEFCONFIG"
+          done
 
-          # pahole 必须有；GitHub runner 的 ubuntu-24.04 默认带 dwarves
+          # 只去掉行号表和宏调试信息，类型与函数信息（BTF 需要的）保留
+          echo 'CONFIG_KCFLAGS="-gno-inline-line-tables -fno-debug-macro"' >> "$DEFCONFIG"
+
+          echo "--- defconfig 相关项 ---"
+          grep -E 'CONFIG_DEBUG_(KERNEL|INFO)|CONFIG_KCFLAGS' "$DEFCONFIG" || true
+          echo "------------------------"
+
+          # pahole
           if ! command -v pahole >/dev/null 2>&1; then
-            echo "pahole 未安装，正在安装 dwarves..."
+            echo "Installing pahole..."
             sudo apt-get update -qq
             sudo apt-get install -y -qq dwarves
           fi
-          echo "pahole: $(pahole --version 2>/dev/null || echo 'MISSING')"
-      # ===== 启用 BTF 结束 =====
+          echo "pahole: $(pahole --version 2>/dev/null || echo MISSING)"
+          echo "nproc : $(nproc)"
+          free -h
+          df -h "$GITHUB_WORKSPACE" | tail -1
+      # ===== 启用 BTF（低内存版）结束 =====
 
       - name: Build Process
         uses: ./.github/workflows/build-process
