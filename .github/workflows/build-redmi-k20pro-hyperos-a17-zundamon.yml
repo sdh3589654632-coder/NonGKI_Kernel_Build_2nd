@@ -168,6 +168,45 @@ jobs:
       - name: Patch Kernel of VPNHide
         uses: ./.github/workflows/patch-vpnhide
 
+      # ===== 启用 BTF 开始 =====
+      # 上游 build-process 只读 defconfig，从不写 CONFIG_DEBUG_INFO_BTF，
+      # 导致内核没有 .BTF 段、/sys/kernel/btf/vmlinux 不存在。
+      # 这里直接往 defconfig 里追加，Build Process 读取时会带上。
+      - name: Enable BTF (CONFIG_DEBUG_INFO_BTF)
+        shell: bash
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE/device_kernel
+
+          DEFCONFIG=arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}
+
+          echo "=========================================="
+          echo " 启用 BTF 支持"
+          echo "=========================================="
+
+          # DEBUG_INFO_BTF 依赖 DEBUG_INFO，且 DEBUG_KERNEL 必须开启
+          grep -q '^CONFIG_DEBUG_KERNEL=y' "$DEFCONFIG" || echo 'CONFIG_DEBUG_KERNEL=y' >> "$DEFCONFIG"
+          grep -q '^CONFIG_DEBUG_INFO=y' "$DEFCONFIG" || echo 'CONFIG_DEBUG_INFO=y' >> "$DEFCONFIG"
+          grep -q '^CONFIG_DEBUG_INFO_BTF=y' "$DEFCONFIG" || echo 'CONFIG_DEBUG_INFO_BTF=y' >> "$DEFCONFIG"
+
+          # 显式关掉会增大 DWARF / 干扰 BTF 的选项
+          sed -i '/^CONFIG_DEBUG_INFO_REDUCED=/d' "$DEFCONFIG"
+          sed -i '/^CONFIG_DEBUG_INFO_SPLIT=/d' "$DEFCONFIG"
+          sed -i '/^CONFIG_DEBUG_INFO_NONE=/d' "$DEFCONFIG"
+
+          echo "defconfig 中的 BTF 相关项:"
+          grep -E 'CONFIG_DEBUG_(KERNEL|INFO)' "$DEFCONFIG" || true
+          echo "=========================================="
+
+          # pahole 必须有；GitHub runner 的 ubuntu-24.04 默认带 dwarves
+          if ! command -v pahole >/dev/null 2>&1; then
+            echo "pahole 未安装，正在安装 dwarves..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq dwarves
+          fi
+          echo "pahole: $(pahole --version 2>/dev/null || echo 'MISSING')"
+      # ===== 启用 BTF 结束 =====
+
       - name: Build Process
         uses: ./.github/workflows/build-process
 
