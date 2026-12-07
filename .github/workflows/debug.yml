@@ -1,0 +1,82 @@
+name: Debug SukiSU Nova SUSFS Location
+
+on:
+  workflow_dispatch:
+
+jobs:
+  locate-susfs:
+    name: Locate SUSFS in SukiSU Nova kernel
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Clone kernel source
+        shell: bash
+        run: |
+          set -e
+          git clone --depth 1 -b zundamon-evo-mountapi \
+            https://github.com/GengWei1997/Zundamon_kernel_xiaomi_raphael.git device_kernel
+          cd device_kernel
+          echo "=== 克隆完成 ==="
+          ls -la | head -30
+
+      - name: Find susfs files
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== 所有 susfs 相关文件 ====="
+          find . -iname "*susfs*" -print || echo "(无匹配)"
+
+          echo ""
+          echo "===== fs/ 目录下文件 ====="
+          ls -la fs/ | head -50
+
+      - name: Find SUSFS key functions
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== susfs_run_sus_path_loop ====="
+          grep -rn "susfs_run_sus_path_loop" --include="*.c" --include="*.h" . || echo "(无匹配)"
+
+          echo ""
+          echo "===== susfs_reflag_sus_path_one ====="
+          grep -rn "susfs_reflag_sus_path_one" --include="*.c" --include="*.h" . || echo "(无匹配)"
+
+          echo ""
+          echo "===== SUS_PATH_LOOP ====="
+          grep -rn "SUS_PATH_LOOP\|susfs_srcu" --include="*.c" --include="*.h" . || echo "(无匹配)"
+
+      - name: Find KernelSU/SukiSU directories
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== KernelSU/SukiSU/ksu 目录 ====="
+          find . -maxdepth 5 -type d \( -iname "*kernelsu*" -o -iname "*sukisu*" -o -iname "*ksu*" \) -print || echo "(无匹配)"
+
+          echo ""
+          echo "===== 顶层目录 ====="
+          ls -d */
+
+      - name: Find setuid/umount hook
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== setuid_hook / kernel_umount ====="
+          grep -rn "setuid_hook\|kernel_umount\|ksu_handle_setuid\|ksu_handle_umount" --include="*.c" --include="*.h" . | head -40 || echo "(无匹配)"
+
+          echo ""
+          echo "===== susfs_extra_works ====="
+          grep -rn "susfs_extra_works" --include="*.c" --include="*.h" . || echo "(无匹配)"
+
+          echo ""
+          echo "===== schedule_work / queue_work 在 KSU 相关文件中 ====="
+          grep -rn "schedule_work\|queue_work" --include="*.c" . | grep -i "ksu\|susfs\|setuid\|umount" | head -30 || echo "(无匹配)"
+
+      - name: Show any file containing SUSFS
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== 含 SUSFS 字样的文件列表 ====="
+          grep -rln "SUSFS\|susfs" --include="*.c" --include="*.h" . | head -40 || echo "(无匹配)"
