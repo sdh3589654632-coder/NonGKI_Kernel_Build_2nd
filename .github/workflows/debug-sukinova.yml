@@ -1,0 +1,83 @@
+name: Debug SukiSU Nova SUSFS Structure
+
+on:
+  workflow_dispatch:
+
+jobs:
+  debug-susfs:
+    name: Debug SukiSU Nova SUSFS structure
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Clone kernel source only
+        shell: bash
+        run: |
+          set -e
+          git clone --depth 1 -b zundamon-evo-mountapi \
+            https://github.com/GengWei1997/Zundamon_kernel_xiaomi_raphael.git device_kernel
+          cd device_kernel
+          echo "=== 内核源码已克隆 ==="
+          ls -d */
+
+      - name: Locate setuid/umount files
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== find setuid/umount ====="
+          find . \( -name "setuid_hook.c" -o -name "kernel_umount.c" -o -name "*setuid*" -o -name "*umount*" \) -print
+
+          echo ""
+          echo "===== KernelSU 目录结构 ====="
+          find . -maxdepth 4 -type d -iname "*kernelsu*" -o -type d -iname "*sukisu*" | head -20
+
+      - name: Grep susfs_extra_works references
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== susfs_extra_works 引用 ====="
+          grep -rn "susfs_extra_works" --include="*.c" --include="*.h" . || echo "(无匹配)"
+
+      - name: Grep schedule_work near susfs/setuid/umount
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== schedule_work 相关（过滤 susfs/setuid/umount） ====="
+          grep -rn "schedule_work" --include="*.c" . | grep -i "susfs\|setuid\|umount" || echo "(无匹配)"
+
+          echo ""
+          echo "===== queue_work 相关（过滤 susfs/setuid/umount） ====="
+          grep -rn "queue_work" --include="*.c" . | grep -i "susfs\|setuid\|umount" || echo "(无匹配)"
+
+      - name: Show setuid_hook context if found
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          F=$(find . -name "setuid_hook.c" | head -1)
+          if [ -n "$F" ]; then
+            echo "===== $F 中 susfs/extra_works 相关上下文 ====="
+            grep -n -C 5 "susfs_extra_works\|schedule_work\|queue_work" "$F" || echo "(该文件无相关匹配)"
+          else
+            echo "未找到 setuid_hook.c"
+          fi
+
+      - name: Show kernel_umount context if found
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          F=$(find . -name "kernel_umount.c" | head -1)
+          if [ -n "$F" ]; then
+            echo "===== $F 中 susfs/extra_works 相关上下文 ====="
+            grep -n -C 5 "susfs_extra_works\|schedule_work\|queue_work" "$F" || echo "(该文件无相关匹配)"
+          else
+            echo "未找到 kernel_umount.c"
+          fi
+
+      - name: Show fs/susfs.c relevant parts
+        shell: bash
+        working-directory: device_kernel
+        run: |
+          echo "===== fs/susfs.c 中 susfs_extra_works 声明与 INIT_WORK ====="
+          grep -n -C 3 "susfs_extra_works\|INIT_WORK" fs/susfs.c || echo "(无匹配)"
