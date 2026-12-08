@@ -1,0 +1,102 @@
+name: Diagnose SUSFS (SukiSU Nova)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "内核仓库"
+        default: "https://github.com/GengWei1997/Zundamon_kernel_xiaomi_raphael.git"
+      kernel_branch:
+        description: "内核分支"
+        default: "zundamon-evo-mountapi"
+      susfs_repo:
+        description: "SuSFS 补丁仓库"
+        default: "https://gitlab.com/simonpunk/susfs4ksu.git"
+      susfs_branch:
+        description: "SuSFS 分支(4.14 非 GKI,分支名请到仓库确认)"
+        default: "kernel-4.14"
+      nova_repo:
+        description: "SukiSU Nova 仓库"
+        default: "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+      nova_branch:
+        description: "SukiSU Nova 分支(留空用默认分支)"
+        default: "main"
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        # 不开 pipefail,避免 `ls | head` 的 Broken pipe 误报失败
+        shell: bash --noprofile --norc {0}
+    steps:
+      - name: Clone kernel
+        run: |
+          git clone --depth 1 -b "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" kernel
+          cd kernel
+          echo "== kernel version =="
+          head -5 Makefile
+          git log -1 --format='%H %s'
+
+      - name: Clone SuSFS patches
+        run: |
+          B="${{ inputs.susfs_branch }}"
+          git clone --depth 1 -b "$B" "${{ inputs.susfs_repo }}" susfs || { echo "SUSFS_CLONE_FAILED"; git ls-remote --heads "${{ inputs.susfs_repo }}"; }
+          echo "== susfs patches =="
+          ls -la susfs/kernel_patches 2>/dev/null
+          echo "== susfs latest commit =="
+          git -C susfs log -1 --format='%H %s' 2>/dev/null
+
+      - name: Clone SukiSU Nova
+        run: |
+          if [ -n "${{ inputs.nova_branch }}" ]; then
+            git clone --depth 1 -b "${{ inputs.nova_branch }}" "${{ inputs.nova_repo }}" nova
+          else
+            git clone --depth 1 "${{ inputs.nova_repo }}" nova
+          fi
+          git -C nova log -1 --format='%H %s'
+          echo "== Nova 里与 susfs 相关的文件和 Kconfig 选项 =="
+          find nova -iname "*susfs*" -not -path "*/.git/*" | head -50
+          grep -rn "KSU_SUSFS" nova --include=Kconfig | head -40
+
+      - name: Kernel already has SUSFS? / hooks check
+        run: |
+          cd kernel
+          echo "== susfs 相关文件(内核里) =="
+          find . -iname "*susfs*" -not -path "./.git/*"
+          echo "== 内核里是否已有 susfs 符号 =="
+          grep -rIl "susfs" --include=*.c --include=*.h --include=Kconfig --include=Makefile . | head -30
+          echo "== 手动 hook / 已有 KSU 代码 =="
+          grep -rIn "ksu_handle_\|CONFIG_KSU" fs kernel drivers --include=*.c --include=*.h | head -40
+          echo "== 已有 KernelSU 目录 =="
+          ls -d KernelSU drivers/kernelsu 2>/dev/null
+
+      - name: Dry-run SUSFS kernel patch
+        run: |
+          cd kernel
+          P=$(ls ../susfs/kernel_patches/50_add_susfs_in_kernel*.patch 2>/dev/null | head -1)
+          echo "patch file: $P"
+          [ -z "$P" ] && { echo "没找到内核侧补丁"; exit 0; }
+          patch -p1 --dry-run -F 3 < "$P" | tee ../kernel_patch_dryrun.log
+          echo "== 失败的 hunk 汇总 =="
+          grep -E "FAILED|can't find file|Reversed|already exists" ../kernel_patch_dryrun.log
+
+      - name: Dry-run SUSFS patch on Nova (KSU side)
+        run: |
+          P=$(ls susfs/kernel_patches/KernelSU/*.patch 2>/dev/null | head -1)
+          echo "patch file: $P"
+          [ -z "$P" ] && { echo "没找到 KSU 侧补丁"; exit 0; }
+          D=$(ls -d nova/KernelSU nova 2>/dev/null | head -1)
+          cd "$D"
+          patch -p1 --dry-run -F 3 < "$OLDPWD/$P" | tee "$OLDPWD/nova_patch_dryrun.log"
+          grep -E "FAILED|can't find file|Reversed|already exists" "$OLDPWD/nova_patch_dryrun.log"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: susfs-diagnose-logs
+          path: |
+            kernel_patch_dryrun.log
+            nova_patch_dryrun.log
+          if-no-files-found: ignore
