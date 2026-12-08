@@ -13,6 +13,9 @@ on:
   workflow_dispatch:
 
 env:
+  # 克隆需要认证/不存在的仓库时直接失败,而不是等输入卡住
+  GIT_TERMINAL_PROMPT : "0"
+
   DEVICE_NAME : "redmi_k20_pro"
   DEVICE_CODENAME : "raphael"
 
@@ -39,12 +42,12 @@ env:
   # 原 BakaSU 固定版本(保留备查,AUTO_GET=true 时不会使用):
   #   KERNELSU_SOURCE : "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/tags/v4.2.0-rc3/kernel/setup.sh"
   #   KERNELSU_BRANCH : "v4.2.0-rc3"
-  KERNELSU_SOURCE : ""
-  KERNELSU_BRANCH : ""
+  # 改用 manual:直接 git clone 指定分支,分支不存在会直接报错,
+  # 不再走 setup.sh(setup.sh 对不存在的分支只会静默留在默认分支)
+  KERNELSU_SOURCE : "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+  KERNELSU_BRANCH : "main"
 
-  # build-ready 里 sukisu 分支已指向 SukiSU-Nova/SukiSU-Nova(main 的 kernel/setup.sh,参数 builtin)
-  KERNELSU_AUTO_GET : "true"
-  KERNELSU_AUTO_FORK : "sukisu"
+  KERNELSU_AUTO_GET : "false"
 
   SUSFS_ENABLE : true
   SUSFS_FIXED : true
@@ -64,7 +67,7 @@ env:
   PACK_METHOD: "AnyKernel3"
   PACK_KMODULES: "false"
 
-  KERNELSU_METHOD: "shell"
+  KERNELSU_METHOD: "manual"
 
   PATCHES_SOURCE: "GengWei1997/NonGKI_Kernel_Patches"
   PATCHES_BRANCH: "zundamon-evo-mountapi"
@@ -219,6 +222,21 @@ jobs:
       - name: Patch Kernel of VPNHide
         uses: ./.github/workflows/patch-vpnhide
 
+
+      - name: Locate ksu_hide_setprocattr (link error)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          echo "== 内核里谁引用了它(调用点) =="
+          grep -rn "ksu_hide_setprocattr" . --include=*.c --include=*.h --include=*.patch -I 2>/dev/null | grep -v "^./out/" | head -20
+          echo "== Nova 自己有没有定义/声明 =="
+          grep -rn "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null | head -10
+          echo "== 补丁仓库和 /tmp/Patches 里谁带来的 =="
+          grep -rln "ksu_hide_setprocattr" NonGKI_Kernel_Patches /tmp/Patches 2>/dev/null | head -10
+          echo "== hooks.c 里 selinux_setprocattr 附近 =="
+          grep -n -B4 -A4 "ksu_hide_setprocattr" security/selinux/hooks.c | head -40
+          exit 0
 
       - name: Build Process
         uses: ./.github/workflows/build-process
