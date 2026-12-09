@@ -250,6 +250,32 @@ jobs:
           grep -n -B4 -A4 "ksu_hide_setprocattr" security/selinux/hooks.c | head -40
           exit 0
 
+      - name: Stub ksu_hide_setprocattr when KSU does not provide it
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          if grep -rq "ksu_hide_setprocattr" drivers/kernelsu --include=*.c 2>/dev/null; then
+            echo "[i] KSU 自己有这个符号,不加桩"; exit 0
+          fi
+          echo "== 声明与调用点(核对签名用) =="
+          grep -rn "ksu_hide_setprocattr" security fs include --include=*.c --include=*.h 2>/dev/null | head -10
+          # 声明是 int/long 返回就返回 0,否则 void
+          RET=void
+          grep -rhE "(int|long)[[:space:]]+ksu_hide_setprocattr" security fs include 2>/dev/null | head -1 | grep -q . && RET=int
+          {
+            echo '#include <linux/types.h>'
+            echo '#include <linux/compiler.h>'
+            echo "__weak ${RET} ksu_hide_setprocattr(const char *name, void *value, size_t size)"
+            echo '{'
+            [ "$RET" = int ] && echo '	return 0;'
+            echo '}'
+          } > fs/ksu_stub.c
+          grep -q "ksu_stub.o" fs/Makefile || printf '\nobj-y += ksu_stub.o\n' >> fs/Makefile
+          echo "== 生成的桩 =="; cat fs/ksu_stub.c
+          echo "::warning::ksu_hide_setprocattr 用空桩顶替,对应的隐藏逻辑不会生效"
+          exit 0
+
       - name: Build Process
         uses: ./.github/workflows/build-process
 
