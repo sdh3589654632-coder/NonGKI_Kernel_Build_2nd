@@ -85,6 +85,7 @@ env:
 
   HOOK_METHOD: "syscall"
 
+  # 已将 KPM_ENABLE 设为 true，并在下方的 defconfig 步骤强制写入 CONFIG_KPM=y
   KPM_ENABLE: "true"
   KPM_INLINE: "false"
   KPM_KPATCH_NEXT: "false"
@@ -186,18 +187,29 @@ jobs:
           echo "(需要其中有: ${KERNELSU_BRANCH})"
           exit 0
 
-      - name: Fix SUSFS defconfig lines
+      - name: Fix SUSFS defconfig lines & Enable KPM
         shell: bash
         run: |
-          set +e
+          set -e
           cd $GITHUB_WORKSPACE/device_kernel
           D=arch/arm64/configs/${DEFCONFIG_NAME}
-          # 1) CONFIG_KSU_SUSFS=y 重复(日志里 "reassigning to symbol KSU_SUSFS"):只留第一行
+          # 1) CONFIG_KSU_SUSFS=y 重复:只留第一行
           awk '!(/^CONFIG_KSU_SUSFS=y$/ && seen++)' "$D" > "$D.tmp" && mv "$D.tmp" "$D"
-          # 2) CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 缺 =y(Nova 的 Kconfig 里有这个选项)
+          # 2) CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 缺 =y
           sed -i 's/^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER$/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y/' "$D"
-          grep -n "KSU_SUSFS" "$D"
-          exit 0
+          
+          # 3) 强制追加 KPM 和 KALLSYMS 配置
+          echo 'CONFIG_KPM=y' >> "$D"
+          echo 'CONFIG_KALLSYMS=y' >> "$D"
+          echo 'CONFIG_KALLSYMS_ALL=y' >> "$D"
+          
+          # 4) 验证是否真的写入成功
+          grep -q '^CONFIG_KPM=y$' "$D" || { echo "ERROR: CONFIG_KPM 未启用"; exit 1; }
+          grep -q '^CONFIG_KALLSYMS=y$' "$D" || { echo "ERROR: CONFIG_KALLSYMS 未启用"; exit 1; }
+          grep -q '^CONFIG_KALLSYMS_ALL=y$' "$D" || { echo "ERROR: CONFIG_KALLSYMS_ALL 未启用"; exit 1; }
+          
+          echo "== 配置检查通过 =="
+          grep -n "KSU_SUSFS\|KPM\|KALLSYMS" "$D"
 
       - name: Port rejected SUSFS hunks (experimental)
         shell: bash
@@ -313,7 +325,7 @@ jobs:
           echo "(上面为空 = 没有任何 Kconfig 定义它,defconfig 里的 CONFIG_KSU_SUSFS* 会被丢弃)"
 
           echo "== defconfig 里的 KSU / SUSFS 行 =="
-          grep -n "KSU\|SUSFS\|KALLSYMS" "$D" | head -40
+          grep -n "KSU\|SUSFS\|KALLSYMS\|KPM" "$D" | head -40
 
           echo "== 内核里的 susfs 文件 =="
           find . -iname "*susfs*" -not -path "./.git/*" | head -30
@@ -374,8 +386,8 @@ jobs:
         run: |
           set +e
           cd $GITHUB_WORKSPACE/device_kernel
-          echo "== 最终 .config 里的 KSU/SUSFS =="
-          grep -n "KSU\|SUSFS\|KPM" out/.config 2>/dev/null | head -60
+          echo "== 最终 .config 里的 KSU/SUSFS/KPM =="
+          grep -n "KSU\|SUSFS\|KPM\|KALLSYMS" out/.config 2>/dev/null | head -60
           echo "== ksu_hide_setprocattr 的定义及其外层 #if(看它被哪个 CONFIG 包住) =="
           for f in $(grep -rl "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null); do
             echo "----- $f -----"
