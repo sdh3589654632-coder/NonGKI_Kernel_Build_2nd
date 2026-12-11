@@ -86,6 +86,12 @@ env:
 
   HOOK_METHOD: "syscall"
 
+  # 上游 build-process 在 KPATCH_NEXT 模式下执行:
+  #     ./kptools-linux -p -k kptools-linux -i Image -o oImage
+  # 但 kptools --help 写的是:
+  #     -k, --kpimg PATH    KPatch-Next image path.
+  # 把用户态 kptools 当 kpimg 注入内核 -> 启动即崩(花屏+无限重启)。
+  # 因此关闭这三个开关，改由下方 "Inject KPM" 步骤用正确的 -k 注入。
   KPM_ENABLE: "false"
   KPM_INLINE: "false"
   KPM_KPATCH_NEXT: "false"
@@ -413,6 +419,70 @@ jobs:
           echo "== 桩文件 =="; cat fs/ksu_stub.c 2>/dev/null
           echo "== 编译出的 ksu_stub.o 是否存在 =="; ls -la out/fs/ksu_stub.o 2>&1
           exit 0
+
+
+      # ===== 自定义 KPM 注入（修正上游 -k 参数错误）=====
+      - name: Inject KPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+          IMAGE_DIR="out/arch/${KERNEL_ARCH}/boot"
+          echo "===== Inject KPM (KPatch-Next) ====="
+
+          if   [ -f "$IMAGE_DIR/Image.gz-dtb" ]; then MODE=gz-dtb
+          elif [ -f "$IMAGE_DIR/Image.gz" ];     then MODE=gz
+          elif [ -f "$IMAGE_DIR/Image" ];        then MODE=plain
+          else echo "[!] no Image, skip"; exit 0
+          fi
+          echo "[i] MODE=$MODE"
+
+          work=$(mktemp -d)
+
+          if [ "$MODE" = "gz-dtb" ]; then
+            cp "$IMAGE_DIR/Image.gz-dtb" "$work/bundle.bin"
+            python3 -c 'import sys,zlib; data=open(sys.argv[1],"rb").read(); d=zlib.decompressobj(16+zlib.MAX_WBITS); d.decompress(data); n=len(data)-len(d.unused_data); open(sys.argv[2],"wb").write(data[:n]); open(sys.argv[3],"wb").write(data[n:]); print("[i] gzip=%d dtb=%d"%(n,len(data)-n))' "$work/bundle.bin" "$work/Image.gz" "$work/appended.dtb"
+            gunzip -c "$work/Image.gz" > "$work/Image"
+          elif [ "$MODE" = "gz" ]; then
+            cp "$IMAGE_DIR/Image.gz" "$work/Image.gz"
+            gunzip -c "$work/Image.gz" > "$work/Image"
+          else
+            cp "$IMAGE_DIR/Image" "$work/Image"
+          fi
+          echo "[i] Image=$(stat -c%s "$work/Image")B"
+
+          echo "[+] fetching KPatch-Next tools"
+          curl -fsSL -o "$work/kpimg-linux"   https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
+          curl -fsSL -o "$work/kptools-linux" https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
+          chmod +x "$work/kptools-linux"
+          ls -lh "$work/kpimg-linux" "$work/kptools-linux"
+
+          echo "[+] patch: -k = kpimg-linux (NOT kptools)"
+          if ! "$work/kptools-linux" -p -k "$work/kpimg-linux" -i "$work/Image" -o "$work/Image.patched"; then
+            echo "[!] patch failed, keep original image"
+            rm -rf "$work"; exit 0
+          fi
+          echo "[i] patched=$(stat -c%s "$work/Image.patched")B"
+
+          echo "----- kptools -l verify -----"
+          "$work/kptools-linux" -l -i "$work/Image.patched" 2>&1 | head -20 || true
+          echo "-----------------------------"
+
+          gzip -9 -c "$work/Image.patched" > "$work/Image.gz.new"
+          case "$MODE" in
+            gz-dtb)
+              cat "$work/Image.gz.new" "$work/appended.dtb" > "$IMAGE_DIR/Image.gz-dtb"
+              cp "$work/Image.gz.new" "$IMAGE_DIR/Image.gz"
+              echo "[+] Image.gz-dtb=$(stat -c%s "$IMAGE_DIR/Image.gz-dtb")B" ;;
+            gz)
+              cp "$work/Image.gz.new" "$IMAGE_DIR/Image.gz"
+              echo "[+] Image.gz updated" ;;
+            plain)
+              cp "$work/Image.patched" "$IMAGE_DIR/Image"
+              echo "[+] Image updated" ;;
+          esac
+          rm -rf "$work"
+      # ===== 自定义 KPM 注入结束 =====
 
       - name: Pack Process
         uses: ./.github/workflows/pack-process
