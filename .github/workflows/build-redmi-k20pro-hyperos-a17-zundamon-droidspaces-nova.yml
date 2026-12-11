@@ -429,21 +429,20 @@ jobs:
 
       # ===== 为 4.14 补齐 __arm64_sys_truncate（kpimg supercall 入口）=====
       # 设备日志: KP sukisu_kpm_supercall_install done: -95
-      # kpimg 的 supercall 依赖 5.x 风格的 __arm64_sys_truncate；
-      # 4.14 只有 SyS_truncate/sys_truncate，导致安装失败，
-      # SukiSU 探测不到 KPM -> 管理器显示"不支持"。
+      # kpimg supercall 依赖 5.x 的 __arm64_sys_truncate(regs)；
+      # 4.14 是 sys_truncate(path, length)，需从 pt_regs 解包。
       - name: Add __arm64_sys_truncate alias for KernelPatch
         shell: bash
         run: |
           set -euo pipefail
           cd $GITHUB_WORKSPACE/device_kernel
           F="fs/open.c"
-          if [ ! -f "$F" ]; then echo "[!] $F 不存在"; exit 0; fi
-          if grep -q "__arm64_sys_truncate" "$F"; then echo "[i] 已存在，跳过"; exit 0; fi
-          echo "[i] 追加 KernelPatch 兼容包装到 $F"
-          echo "Ci8qCiAqIEtlcm5lbFBhdGNoL0tQTSBjb21wYXRpYmlsaXR5OiA0LjE0IG5hbWVzIHN5c2NhbGwgZW50cnkgcG9pbnRzCiAqIHN5c188bmFtZT4oc3RydWN0IHB0X3JlZ3MgKiksIHdoaWxlIExpbnV4IDUueCB1c2VzIF9fYXJtNjRfc3lzXzxuYW1lPi4KICoga3BpbWcgbG9va3MgdXAgX19hcm02NF9zeXNfdHJ1bmNhdGUgdG8gaW5zdGFsbCBpdHMgc3VwZXJjYWxsIGVudHJ5IGFuZAogKiByZXR1cm5zIC1FT1BOT1RTVVBQIHdoZW4gbWlzc2luZywgc28gU3VraVNVJ3MgS1BNIHByb2JlIGZhaWxzIGFuZCB0aGUKICogbWFuYWdlciByZXBvcnRzICJub3Qgc3VwcG9ydGVkIi4gVGhlc2UgZm9yd2FyZGVycyBleHBvc2UgdGhlIDUueCBuYW1lcy4KICovCmFzbWxpbmthZ2UgbG9uZyBfX2FybTY0X3N5c190cnVuY2F0ZShjb25zdCBzdHJ1Y3QgcHRfcmVncyAqcmVncykKewoJcmV0dXJuIHN5c190cnVuY2F0ZShyZWdzKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X3N5c190cnVuY2F0ZSk7Cgphc21saW5rYWdlIGxvbmcgX19hcm02NF9zeXNfZnRydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gc3lzX2Z0cnVuY2F0ZShyZWdzKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X3N5c19mdHJ1bmNhdGUpOwoKI2lmZGVmIENPTkZJR19DT01QQVQKYXNtbGlua2FnZSBsb25nIF9fYXJtNjRfY29tcGF0X3N5c190cnVuY2F0ZShjb25zdCBzdHJ1Y3QgcHRfcmVncyAqcmVncykKewoJcmV0dXJuIGNvbXBhdF9zeXNfdHJ1bmNhdGUocmVncyk7Cn0KRVhQT1JUX1NZTUJPTF9HUEwoX19hcm02NF9jb21wYXRfc3lzX3RydW5jYXRlKTsKCmFzbWxpbmthZ2UgbG9uZyBfX2FybTY0X2NvbXBhdF9zeXNfZnRydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gY29tcGF0X3N5c19mdHJ1bmNhdGUocmVncyk7Cn0KRVhQT1JUX1NZTUJPTF9HUEwoX19hcm02NF9jb21wYXRfc3lzX2Z0cnVuY2F0ZSk7CiNlbmRpZgo=" | base64 -d >> "$F"
-          echo "--- 追加后检查 ---"
-          grep -n "__arm64_sys_truncate\|__arm64_sys_ftruncate" "$F" || true
+          if [ ! -f "$F" ]; then echo "[!] $F not found"; exit 0; fi
+          if grep -q "__arm64_sys_truncate" "$F"; then echo "[i] already present"; exit 0; fi
+          echo "[i] appending KernelPatch compat wrappers to $F"
+          echo "Ci8qCiAqIEtlcm5lbFBhdGNoL0tQTSBjb21wYXRpYmlsaXR5OiA0LjE0IGRlY2xhcmVzIHN5c2NhbGwgZW50cnkgcG9pbnRzIGFzCiAqIHN5c188bmFtZT4oY29uc3QgY2hhciBfX3VzZXIgKiwgbG9uZyksIHdoaWxlIExpbnV4IDUueCB1c2VzCiAqIF9fYXJtNjRfc3lzXzxuYW1lPihjb25zdCBzdHJ1Y3QgcHRfcmVncyAqKS4ga3BpbWcgbG9va3MgdXAKICogX19hcm02NF9zeXNfdHJ1bmNhdGUgdG8gaW5zdGFsbCBpdHMgc3VwZXJjYWxsIGVudHJ5IGFuZCByZXR1cm5zCiAqIC1FT1BOT1RTVVBQIHdoZW4gdGhlIHN5bWJvbCBpcyBtaXNzaW5nLCB3aGljaCBtYWtlcyBTdWtpU1UncyBLUE0gcHJvYmUKICogZmFpbCBhbmQgdGhlIG1hbmFnZXIgcmVwb3J0ICJub3Qgc3VwcG9ydGVkIi4gVGhlc2UgZm9yd2FyZGVycyBleHBvc2UgdGhlCiAqIDUueCBuYW1lcyBhbmQgdW5wYWNrIHRoZSByZWdpc3RlcnMgdGhlIHNhbWUgd2F5IDUueCBkb2VzLgogKi8KYXNtbGlua2FnZSBsb25nIF9fYXJtNjRfc3lzX3RydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gc3lzX3RydW5jYXRlKChjb25zdCBjaGFyIF9fdXNlciAqKXJlZ3MtPnJlZ3NbMF0sCgkJCSAgICAobG9uZylyZWdzLT5yZWdzWzFdKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X3N5c190cnVuY2F0ZSk7Cgphc21saW5rYWdlIGxvbmcgX19hcm02NF9zeXNfZnRydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gc3lzX2Z0cnVuY2F0ZSgodW5zaWduZWQgaW50KXJlZ3MtPnJlZ3NbMF0sCgkJCSAgICAgKG9mZl90KXJlZ3MtPnJlZ3NbMV0pOwp9CkVYUE9SVF9TWU1CT0xfR1BMKF9fYXJtNjRfc3lzX2Z0cnVuY2F0ZSk7CgojaWZkZWYgQ09ORklHX0NPTVBBVAphc21saW5rYWdlIGxvbmcgX19hcm02NF9jb21wYXRfc3lzX3RydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gY29tcGF0X3N5c190cnVuY2F0ZSgoY29uc3QgY2hhciBfX3VzZXIgKilyZWdzLT5yZWdzWzBdLAoJCQkJICAgKGNvbXBhdF9vZmZfdClyZWdzLT5yZWdzWzFdKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X2NvbXBhdF9zeXNfdHJ1bmNhdGUpOwoKYXNtbGlua2FnZSBsb25nIF9fYXJtNjRfY29tcGF0X3N5c19mdHJ1bmNhdGUoY29uc3Qgc3RydWN0IHB0X3JlZ3MgKnJlZ3MpCnsKCXJldHVybiBjb21wYXRfc3lzX2Z0cnVuY2F0ZSgodW5zaWduZWQgaW50KXJlZ3MtPnJlZ3NbMF0sCgkJCQkgICAgKGNvbXBhdF9vZmZfdClyZWdzLT5yZWdzWzFdKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X2NvbXBhdF9zeXNfZnRydW5jYXRlKTsKI2VuZGlmCg==" | base64 -d >> "$F"
+          echo "--- tail of $F ---"
+          tail -45 "$F"
       # ===== 兼容包装结束 =====
 
       - name: Enable CONFIG_KPM (relax KSU_CAN_USE_KPM to 4.14)
