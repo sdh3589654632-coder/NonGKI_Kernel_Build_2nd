@@ -426,6 +426,26 @@ jobs:
       # ksu_extension_kpm_get() 只走 #else 分支返回 0（管理器显示"不支持"）。
       # 这里放宽到 4.14，并在 defconfig 打开 CONFIG_KPM=y。
       # kpimg 已由 Inject KPM 步骤用 SukiSU 官方 android 版注入。
+
+      # ===== 为 4.14 补齐 __arm64_sys_truncate（kpimg supercall 入口）=====
+      # 设备日志: KP sukisu_kpm_supercall_install done: -95
+      # kpimg 的 supercall 依赖 5.x 风格的 __arm64_sys_truncate；
+      # 4.14 只有 SyS_truncate/sys_truncate，导致安装失败，
+      # SukiSU 探测不到 KPM -> 管理器显示"不支持"。
+      - name: Add __arm64_sys_truncate alias for KernelPatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+          F="fs/open.c"
+          if [ ! -f "$F" ]; then echo "[!] $F 不存在"; exit 0; fi
+          if grep -q "__arm64_sys_truncate" "$F"; then echo "[i] 已存在，跳过"; exit 0; fi
+          echo "[i] 追加 KernelPatch 兼容包装到 $F"
+          echo "Ci8qCiAqIEtlcm5lbFBhdGNoL0tQTSBjb21wYXRpYmlsaXR5OiA0LjE0IG5hbWVzIHN5c2NhbGwgZW50cnkgcG9pbnRzCiAqIHN5c188bmFtZT4oc3RydWN0IHB0X3JlZ3MgKiksIHdoaWxlIExpbnV4IDUueCB1c2VzIF9fYXJtNjRfc3lzXzxuYW1lPi4KICoga3BpbWcgbG9va3MgdXAgX19hcm02NF9zeXNfdHJ1bmNhdGUgdG8gaW5zdGFsbCBpdHMgc3VwZXJjYWxsIGVudHJ5IGFuZAogKiByZXR1cm5zIC1FT1BOT1RTVVBQIHdoZW4gbWlzc2luZywgc28gU3VraVNVJ3MgS1BNIHByb2JlIGZhaWxzIGFuZCB0aGUKICogbWFuYWdlciByZXBvcnRzICJub3Qgc3VwcG9ydGVkIi4gVGhlc2UgZm9yd2FyZGVycyBleHBvc2UgdGhlIDUueCBuYW1lcy4KICovCmFzbWxpbmthZ2UgbG9uZyBfX2FybTY0X3N5c190cnVuY2F0ZShjb25zdCBzdHJ1Y3QgcHRfcmVncyAqcmVncykKewoJcmV0dXJuIHN5c190cnVuY2F0ZShyZWdzKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X3N5c190cnVuY2F0ZSk7Cgphc21saW5rYWdlIGxvbmcgX19hcm02NF9zeXNfZnRydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gc3lzX2Z0cnVuY2F0ZShyZWdzKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X3N5c19mdHJ1bmNhdGUpOwoKI2lmZGVmIENPTkZJR19DT01QQVQKYXNtbGlua2FnZSBsb25nIF9fYXJtNjRfY29tcGF0X3N5c190cnVuY2F0ZShjb25zdCBzdHJ1Y3QgcHRfcmVncyAqcmVncykKewoJcmV0dXJuIGNvbXBhdF9zeXNfdHJ1bmNhdGUocmVncyk7Cn0KRVhQT1JUX1NZTUJPTF9HUEwoX19hcm02NF9jb21wYXRfc3lzX3RydW5jYXRlKTsKCmFzbWxpbmthZ2UgbG9uZyBfX2FybTY0X2NvbXBhdF9zeXNfZnRydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gY29tcGF0X3N5c19mdHJ1bmNhdGUocmVncyk7Cn0KRVhQT1JUX1NZTUJPTF9HUEwoX19hcm02NF9jb21wYXRfc3lzX2Z0cnVuY2F0ZSk7CiNlbmRpZgo=" | base64 -d >> "$F"
+          echo "--- 追加后检查 ---"
+          grep -n "__arm64_sys_truncate\|__arm64_sys_ftruncate" "$F" || true
+      # ===== 兼容包装结束 =====
+
       - name: Enable CONFIG_KPM (relax KSU_CAN_USE_KPM to 4.14)
         shell: bash
         run: |
@@ -526,8 +546,12 @@ jobs:
           echo "[+] kpimg info:"
           "$work/kptools" -k "$work/kpimg" 2>&1 | head -10 || true
 
-          echo "[+] patch: -k kpimg"
-          if ! "$work/kptools" -p -k "$work/kpimg" -i "$work/Image" -o "$work/Image.patched"; then
+          # 必须指定 superkey：kpimg 用它鉴权 supercall。
+          # 不指定时日志会打印 "root_key mode with empty superkey: root_superkey zeroed"，
+          # 导致 SukiSU 的 ABI 探测失败，管理器显示"不支持"。
+          SUPERKEY="sukisu_raphael_2026"
+          echo "[+] patch: -k kpimg -s <superkey>"
+          if ! "$work/kptools" -p -k "$work/kpimg" -s "$SUPERKEY" -i "$work/Image" -o "$work/Image.patched"; then
             echo "[!] patch failed, keep original image"
             rm -rf "$work"; exit 0
           fi
