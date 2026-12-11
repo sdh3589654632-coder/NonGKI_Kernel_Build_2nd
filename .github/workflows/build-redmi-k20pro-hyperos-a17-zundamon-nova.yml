@@ -449,14 +449,20 @@ jobs:
           exit 0
 
 
-      # ===== 自定义 KPM 注入（修正上游 -k 参数错误）=====
+
+
+      # ===== 自定义 KPM 注入（SukiSU 官方 KernelPatch, android 版 kpimg）=====
+      # 上游 build-process 的 KPATCH_NEXT 路径有两个问题：
+      #   1. -k 传的是 kptools 自己，不是 kpimg
+      #   2. 用的是 KernelSU-Next 的 kpimg（config=linux），
+      #      Android 内核需要 config=android 的版本（SukiSU 官方维护）
       - name: Inject KPM
         shell: bash
         run: |
           set -euo pipefail
           cd $GITHUB_WORKSPACE/device_kernel
           IMAGE_DIR="out/arch/${KERNEL_ARCH}/boot"
-          echo "===== Inject KPM (KPatch-Next) ====="
+          echo "===== Inject KPM (SukiSU KernelPatch) ====="
 
           if   [ -f "$IMAGE_DIR/Image.gz-dtb" ]; then MODE=gz-dtb
           elif [ -f "$IMAGE_DIR/Image.gz" ];     then MODE=gz
@@ -479,21 +485,24 @@ jobs:
           fi
           echo "[i] Image=$(stat -c%s "$work/Image")B"
 
-          echo "[+] fetching KPatch-Next tools"
-          curl -fsSL -o "$work/kpimg-linux"   https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
-          curl -fsSL -o "$work/kptools-linux" https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
-          chmod +x "$work/kptools-linux"
-          ls -lh "$work/kpimg-linux" "$work/kptools-linux"
+          echo "[+] fetching SukiSU KernelPatch tools"
+          curl -fsSL -o "$work/kpimg"  https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch/releases/latest/download/kpimg
+          curl -fsSL -o "$work/kptools" https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch/releases/latest/download/kptools-linux
+          chmod +x "$work/kptools"
+          ls -lh "$work/kpimg" "$work/kptools"
 
-          echo "[+] patch: -k = kpimg-linux (NOT kptools)"
-          if ! "$work/kptools-linux" -p -k "$work/kpimg-linux" -i "$work/Image" -o "$work/Image.patched"; then
+          echo "[+] kpimg info:"
+          "$work/kptools" -k "$work/kpimg" 2>&1 | head -10 || true
+
+          echo "[+] patch: -k kpimg"
+          if ! "$work/kptools" -p -k "$work/kpimg" -i "$work/Image" -o "$work/Image.patched"; then
             echo "[!] patch failed, keep original image"
             rm -rf "$work"; exit 0
           fi
           echo "[i] patched=$(stat -c%s "$work/Image.patched")B"
 
           echo "----- kptools -l verify -----"
-          "$work/kptools-linux" -l -i "$work/Image.patched" 2>&1 | head -20 || true
+          "$work/kptools" -l -i "$work/Image.patched" 2>&1 | head -25 || true
           echo "-----------------------------"
 
           gzip -9 -c "$work/Image.patched" > "$work/Image.gz.new"
