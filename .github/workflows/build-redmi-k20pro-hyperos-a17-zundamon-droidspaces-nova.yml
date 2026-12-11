@@ -419,6 +419,47 @@ jobs:
           echo "::warning::ksu_hide_setprocattr 用空桩顶替,对应的隐藏逻辑不会生效"
           exit 0
 
+
+      # ===== 启用 CONFIG_KPM（放宽版本门槛）=====
+      # SukiSU 的 KPM 代码被 ksu.c 里的 #ifdef KSU_CAN_USE_KPM 包住，
+      # 而该宏在 kernel_compat.h 里要求 >= 5.10，导致 4.14 上
+      # ksu_extension_kpm_get() 只走 #else 分支返回 0（管理器显示"不支持"）。
+      # 这里放宽到 4.14，并在 defconfig 打开 CONFIG_KPM=y。
+      # kpimg 已由 Inject KPM 步骤用 SukiSU 官方 android 版注入。
+      - name: Enable CONFIG_KPM (relax KSU_CAN_USE_KPM to 4.14)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+
+          echo "===== Enable CONFIG_KPM ====="
+
+          # 1. 放宽 KSU_CAN_USE_KPM 的版本门槛
+          KC="KernelSU/kernel/kernel_compat.h"
+          if [ ! -f "$KC" ]; then
+            echo "[!] $KC 不存在，跳过"
+            exit 0
+          fi
+          echo "--- before ---"
+          grep -n -B2 -A2 "KSU_CAN_USE_KPM" "$KC" | head -20
+          sed -i 's|^#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)|' "$KC"
+          echo "--- after ---"
+          grep -n -B2 -A2 "KSU_CAN_USE_KPM" "$KC" | head -20
+
+          # 2. defconfig 打开 CONFIG_KPM
+          D="arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}"
+          grep -q '^CONFIG_KPM=y' "$D" || echo 'CONFIG_KPM=y' >> "$D"
+          # Kconfig 里 KPM select KALLSYMS / KALLSYMS_ALL，确保没有被显式关掉
+          sed -i '/^# CONFIG_KALLSYMS_ALL is not set$/d' "$D"
+          sed -i '/^# CONFIG_KALLSYMS is not set$/d' "$D"
+          grep -q '^CONFIG_KALLSYMS=y'     "$D" || echo 'CONFIG_KALLSYMS=y'     >> "$D"
+          grep -q '^CONFIG_KALLSYMS_ALL=y' "$D" || echo 'CONFIG_KALLSYMS_ALL=y' >> "$D"
+
+          echo "--- defconfig KPM/KALLSYMS ---"
+          grep -E '^CONFIG_(KPM|KALLSYMS)' "$D" || true
+          echo "===== done ====="
+      # ===== 启用 CONFIG_KPM 结束 =====
+
       - name: Build Process
         uses: ./.github/workflows/build-process
 
