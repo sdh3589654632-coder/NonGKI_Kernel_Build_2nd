@@ -133,6 +133,25 @@ jobs:
           echo "(需要其中有: ${KERNELSU_BRANCH})"
           exit 0
 
+
+      # ===== 预修补 curlx.sh（避免 -C - 断点续传导致下载损坏）=====
+      # 上游 Bin/curlx.sh 内部使用 `curl -C -`，若 runner 有残留文件会
+      # 续传并拼出损坏的 tar.gz，日志表现为 "gzip: stdin: not in gzip format"。
+      # 这里在 build-env 移动该脚本之前先把它改掉。
+      - name: Patch curlx.sh (drop -C - resume)
+        shell: bash
+        run: |
+          set -euo pipefail
+          F="$GITHUB_WORKSPACE/Bin/curlx.sh"
+          if [ -f "$F" ]; then
+            echo "--- before ---"; cat "$F"
+            sed -i 's/curl -C -/curl/g; s/ -C - / /g' "$F"
+            echo "--- after ---"; cat "$F"
+          else
+            echo "[!] $F 不存在，跳过"
+          fi
+      # ===== 预修补结束 =====
+
       - name: Compilation environment preparation
         uses: ./.github/workflows/build-env
 
