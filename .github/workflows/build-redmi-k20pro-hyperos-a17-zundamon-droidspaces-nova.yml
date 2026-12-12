@@ -444,9 +444,13 @@ jobs:
            * 不 include policy/allowlist.h：那个头文件（以及它拉进来的其它 KSU 头）
            * 里有 `void ksu_persistent_allow_list();` 这类旧式无原型声明，
            * 内核树带着 -Wstrict-prototypes -Werror 编译会直接报错。
-           * 这里只用到这一个函数，自己声明即可。
+           *
+           * allowlist.h 里真正的符号是 __ksu_is_allow_uid_for_current()，
+           * 带下划线前缀；ksu_is_allow_uid_for_current 只是它的宏别名
+           * （见 allowlist.h:36）。所以要声明的是带下划线的那个，
+           * 否则编译期没有宏可以展开，链接期就会 undefined symbol。
            */
-          extern bool ksu_is_allow_uid_for_current(uid_t uid);
+          extern bool __ksu_is_allow_uid_for_current(uid_t uid);
 
           /*
            * selinux_state / enforcing_enabled()：drivers/kernelsu/Makefile 里已经
@@ -575,7 +579,7 @@ jobs:
           	if (uid == 0 || uid == 1000 || uid == 2000)
           		return false;
 
-          	if (ksu_is_allow_uid_for_current(uid))
+          	if (__ksu_is_allow_uid_for_current(uid))
           		return false;
 
           	if (task->tgid == 1)
