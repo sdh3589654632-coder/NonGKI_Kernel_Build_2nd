@@ -870,8 +870,25 @@ jobs:
 
           echo
           echo "===== 4. 前置条件确认 ====="
-          OUT="${GITHUB_WORKSPACE}/device_kernel/out/.config"
-          [ -f "$OUT" ] || OUT="$(dirname "$KSU")/out/.config"
+          # .config 在 device_kernel/out/ 下，而 KSU 可能在 device_kernel/KernelSU/kernel
+          # 或 $GITHUB_WORKSPACE/KernelSU/kernel，层级不固定，这里向上逐级找。
+          OUT=""
+          d="$KSU"
+          while [ "$d" != "/" ] && [ -n "$d" ]; do
+            if [ -f "$d/out/.config" ]; then OUT="$d/out/.config"; break; fi
+            d="$(dirname "$d")"
+          done
+          # KSU 可能在内核树外（$GITHUB_WORKSPACE/KernelSU/kernel），祖先链够不着
+          if [ -z "$OUT" ]; then
+            for c in "$GITHUB_WORKSPACE/device_kernel/out/.config"                  "$GITHUB_WORKSPACE/out/.config"; do
+              if [ -f "$c" ]; then OUT="$c"; break; fi
+            done
+          fi
+          if [ -z "$OUT" ]; then
+            echo "[X] 找不到 out/.config，无法确认前置条件"
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -name .config -path '*/out/*' 2>/dev/null | head
+            exit 1
+          fi
           echo "config: $OUT"
           # Nova 的 Kconfig 比 BakaSU 多出 KSU_LSM_SECURITY_HOOKS 等项，
           # 若 .config 里没有，后面 make 的 silentoldconfig 会进交互模式直接失败。
