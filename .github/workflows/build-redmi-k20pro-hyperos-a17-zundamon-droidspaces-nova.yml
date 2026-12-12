@@ -522,7 +522,28 @@ jobs:
           echo "--- after (IO / TCP / QDISC) ---"
           grep -nE '^#? ?CONFIG_(IOSCHED_|DEFAULT_IOSCHED|DEFAULT_CFQ|CFQ_GROUP|DEFAULT_DEADLINE|DEFAULT_CUBIC|DEFAULT_BBR|TCP_CONG_BBR|TCP_CONG_CUBIC|TCP_CONG_ADVANCED|NET_SCH_FQ)' "$D" || true
 
-          # ---------- 3. 断言：关键项必须就位 ----------
+          # ---------- 3. CPU 调频：默认 schedutil，同时编入 interactive 备选 ----------
+          # 原来默认 performance（永远满频），SM8150 会过热触发温控降频，反而帧率不稳
+          # 做法：先删掉所有 DEFAULT_GOV_* 行（无论 =y 还是 is not set），再统一追加
+          sed -i '/^#\? *CONFIG_CPU_FREQ_DEFAULT_GOV_/d' "$D"
+          echo 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' >> "$D"
+          # 保留 performance 作为运行时备选
+          grep -q '^CONFIG_CPU_FREQ_GOV_PERFORMANCE=y' "$D" || echo 'CONFIG_CPU_FREQ_GOV_PERFORMANCE=y' >> "$D"
+          # 编入 interactive（响应更快，可运行时切换）
+          grep -q '^CONFIG_CPU_FREQ_GOV_INTERACTIVE=y' "$D" || echo 'CONFIG_CPU_FREQ_GOV_INTERACTIVE=y' >> "$D"
+
+          echo "--- after (CPUFREQ GOV) ---"
+          grep -nE '^#? ?CONFIG_CPU_FREQ_(DEFAULT_)?GOV' "$D" || true
+
+          # ---------- 4. 断言：关键项必须就位 ----------
+          for k in 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' \
+                   'CONFIG_CPU_FREQ_GOV_INTERACTIVE=y' \
+                   'CONFIG_CPU_FREQ_GOV_PERFORMANCE=y'; do
+            if ! grep -qxF "$k" "$D"; then
+              echo "[x] 缺少: $k"
+              exit 1
+            fi
+          done
           for k in 'CONFIG_IOSCHED_DEADLINE=y' 'CONFIG_IOSCHED_CFQ=y' \
                    'CONFIG_DEFAULT_IOSCHED="deadline"' 'CONFIG_DEFAULT_DEADLINE=y' \
                    'CONFIG_TCP_CONG_BBR=y' 'CONFIG_DEFAULT_BBR=y' \
