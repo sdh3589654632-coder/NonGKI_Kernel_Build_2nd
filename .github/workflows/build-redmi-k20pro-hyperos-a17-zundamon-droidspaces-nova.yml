@@ -478,6 +478,63 @@ jobs:
           grep -E '^CONFIG_(KPM|KALLSYMS)' "$D" || true
           echo "===== done ====="
       # ===== 启用 CONFIG_KPM 结束 =====
+      # ===== Tune defconfig (deadline + BBR + fq) =====
+      - name: Tune defconfig (deadline + BBR + fq)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+
+          echo "===== Tune defconfig ====="
+          D="arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}"
+          if [ ! -f "$D" ]; then
+            echo "[!] $D 不存在，跳过"
+            exit 0
+          fi
+
+          echo "--- before (IO / TCP / QDISC) ---"
+          grep -nE '^#? ?CONFIG_(IOSCHED_|DEFAULT_IOSCHED|DEFAULT_CFQ|CFQ_GROUP|DEFAULT_DEADLINE|DEFAULT_CUBIC|DEFAULT_BBR|TCP_CONG_BBR|TCP_CONG_CUBIC|TCP_CONG_ADVANCED|NET_SCH_FQ)' "$D" || true
+
+          # ---------- 1. I/O 调度器：默认 deadline，同时保留 cfq 作运行时备选 ----------
+          # deadline 打开（原来被显式关掉）
+          sed -i 's/^# CONFIG_IOSCHED_DEADLINE is not set$/CONFIG_IOSCHED_DEADLINE=y/' "$D"
+          grep -q '^CONFIG_IOSCHED_DEADLINE=y' "$D" || echo 'CONFIG_IOSCHED_DEADLINE=y' >> "$D"
+          # cfq 保留（运行时可以 echo cfq > /sys/block/sda/queue/scheduler 回退）
+          sed -i 's/^# CONFIG_IOSCHED_CFQ is not set$/CONFIG_IOSCHED_CFQ=y/' "$D"
+          grep -q '^CONFIG_IOSCHED_CFQ=y' "$D" || echo 'CONFIG_IOSCHED_CFQ=y' >> "$D"
+          # 默认调度器 = deadline（先删旧的 DEFAULT_IOSCHED 行，再追加）
+          sed -i '/^CONFIG_DEFAULT_IOSCHED=/d' "$D"
+          grep -q '^CONFIG_DEFAULT_DEADLINE=y' "$D" || echo 'CONFIG_DEFAULT_DEADLINE=y' >> "$D"
+          grep -q '^# CONFIG_DEFAULT_CFQ is not set' "$D" || echo '# CONFIG_DEFAULT_CFQ is not set' >> "$D"
+          echo 'CONFIG_DEFAULT_IOSCHED="deadline"' >> "$D"
+
+          # ---------- 2. 网络：默认 BBR + fq 队列 ----------
+          grep -q '^CONFIG_TCP_CONG_ADVANCED=y' "$D" || echo 'CONFIG_TCP_CONG_ADVANCED=y' >> "$D"
+          grep -q '^CONFIG_TCP_CONG_CUBIC=y' "$D" || echo 'CONFIG_TCP_CONG_CUBIC=y' >> "$D"
+          grep -q '^CONFIG_TCP_CONG_BBR=y' "$D" || echo 'CONFIG_TCP_CONG_BBR=y' >> "$D"
+          # CONFIG_DEFAULT_TCP_CONG 是 Kconfig 派生值，必须先关 cubic 再开 bbr
+          sed -i '/^CONFIG_DEFAULT_TCP_CONG=/d' "$D"
+          grep -q '^# CONFIG_DEFAULT_CUBIC is not set' "$D" || echo '# CONFIG_DEFAULT_CUBIC is not set' >> "$D"
+          grep -q '^CONFIG_DEFAULT_BBR=y' "$D" || echo 'CONFIG_DEFAULT_BBR=y' >> "$D"
+          # fq 编入（默认 qdisc 仍是 pfifo_fast，需要用户态 tc 才启用）
+          grep -q '^CONFIG_NET_SCH_FQ=y' "$D" || echo 'CONFIG_NET_SCH_FQ=y' >> "$D"
+
+          echo "--- after (IO / TCP / QDISC) ---"
+          grep -nE '^#? ?CONFIG_(IOSCHED_|DEFAULT_IOSCHED|DEFAULT_CFQ|CFQ_GROUP|DEFAULT_DEADLINE|DEFAULT_CUBIC|DEFAULT_BBR|TCP_CONG_BBR|TCP_CONG_CUBIC|TCP_CONG_ADVANCED|NET_SCH_FQ)' "$D" || true
+
+          # ---------- 3. 断言：关键项必须就位 ----------
+          for k in 'CONFIG_IOSCHED_DEADLINE=y' 'CONFIG_IOSCHED_CFQ=y' \
+                   'CONFIG_DEFAULT_IOSCHED="deadline"' 'CONFIG_DEFAULT_DEADLINE=y' \
+                   'CONFIG_TCP_CONG_BBR=y' 'CONFIG_DEFAULT_BBR=y' \
+                   '# CONFIG_DEFAULT_CUBIC is not set' 'CONFIG_NET_SCH_FQ=y'; do
+            if ! grep -qxF "$k" "$D"; then
+              echo "[x] 缺少: $k"
+              exit 1
+            fi
+          done
+          echo "[OK] defconfig 调优断言全部通过"
+          echo "===== done ====="
+      # ===== Tune defconfig 结束 =====
 
       - name: Build Process
         uses: ./.github/workflows/build-process
