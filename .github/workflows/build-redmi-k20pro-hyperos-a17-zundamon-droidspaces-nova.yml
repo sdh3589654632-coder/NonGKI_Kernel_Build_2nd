@@ -438,9 +438,15 @@ jobs:
           #include <net/ip.h>
           #include <net/ipv6.h>
 
-          #include "../policy/allowlist.h"
-
           #include "port_hider.h"
+
+          /*
+           * 不 include policy/allowlist.h：那个头文件（以及它拉进来的其它 KSU 头）
+           * 里有 `void ksu_persistent_allow_list();` 这类旧式无原型声明，
+           * 内核树带着 -Wstrict-prototypes -Werror 编译会直接报错。
+           * 这里只用到这一个函数，自己声明即可。
+           */
+          extern bool ksu_is_allow_uid_for_current(uid_t uid);
 
           /*
            * selinux_state / enforcing_enabled()：drivers/kernelsu/Makefile 里已经
