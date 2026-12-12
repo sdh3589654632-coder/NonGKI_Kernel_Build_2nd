@@ -632,6 +632,7 @@ jobs:
           			      size_t count, loff_t *ppos)
           {
           	char *buf, *cmd, *arg;
+          	size_t len;
 
           	if (count == 0 || count >= 512)
           		return -EINVAL;
@@ -645,8 +646,19 @@ jobs:
           		return -EFAULT;
           	}
 
-          	while (count > 0 && (buf[count - 1] == '\n' || buf[count - 1] == '\r'))
-          		buf[--count] = '\0';
+          	/*
+          	 * 注意：这里绝对不能动 count。
+          	 * write() 必须返回"实际写入的字节数"，返回 0 会让调用方
+          	 * （printf / cat / dd / sh 重定向）认为一个字节都没写进去，
+          	 * 从而报 EINVAL。shell 常把 "enable\n" 拆成两次 write，
+          	 * 第二次只写 "\n"，旧代码在这里把 count 减到 0 后 return 0，
+          	 * 于是 WebUI 里"保存失败：写入内核节点失败"。
+          	 */
+          	for (len = count; len > 0; len--) {
+          		if (buf[len - 1] != '\n' && buf[len - 1] != '\r')
+          			break;
+          		buf[len - 1] = '\0';
+          	}
 
           	cmd = strim(buf);
           	arg = strchr(cmd, ' ');
@@ -681,14 +693,14 @@ jobs:
           		}
           		if (n > 0)
           			sph_port_count = n;
-          	} else {
+          	} else if (*cmd != '\0') {
           		kfree(buf);
           		return -EINVAL;
           	}
 
           	kfree(buf);
           	*ppos += count;
-          	return count;
+          	return (ssize_t)count;
           }
 
           static const struct file_operations sph_proc_fops = {
@@ -1614,6 +1626,7 @@ jobs:
             "use strict";
 
             var MODDIR = null;
+            var NODE_PATH = "/proc/scene_hider";
             var MAX_PORTS = 16;
 
             var $ = function (id) { return document.getElementById(id); };
@@ -1640,8 +1653,56 @@ jobs:
               el.textContent = msg;
             }
 
-            /* ---------------- 命令执行 ---------------- */
-            // 模块管理器提供三种桥接调用方式，从新到旧依次尝试。
+            /* ================= 模块管理器桥接 ================= */
+            //
+            // 各家管理器的桥接接口差别很大，实测下来是这样：
+            //
+            //   SukiSU-Nova v3.0.0
+            //     ksu.exec(cmd)            同步返回 string，但【只有 stdout 的最后一行】
+            //     ksu.exec(cmd, {})        -> undefined
+            //     ksu.exec(cmd, {}, fn)    抛 Java 异常
+            //     ksu.exec(cmd, '{}', cb)  返回 undefined，回调永远不触发
+            //     ksu.io()                 可用（读文件走 Base64）
+            //
+            //   KernelSU-Next / 官方 KernelSU
+            //     ksu.exec(cmd, opts, cbName) -> 回调 window[cbName](errno, stdout, stderr)
+            //     ksu.io() 视版本而定
+            //
+            // 所以：
+            //   - 要拿多行文本      -> readFile()，优先 io()，退回到 exec + base64
+            //   - 只要副作用        -> exec()，不依赖返回值
+            //   - 判断文件在不在    -> fileExists()，优先 io()
+            //
+
+            function hasIO() {
+              try {
+                return hasKsu() && typeof window.ksu.io === "function";
+              } catch (e) {
+                return false;
+              }
+            }
+
+            /* ---------------- Base64 编解码 ---------------- */
+            function b64dec(str) {
+              if (str === null || str === undefined) return "";
+              var s = String(str);
+              try {
+                // UTF-8 安全解码
+                return decodeURIComponent(escape(atob(s)));
+              } catch (e) {
+                try { return atob(s); } catch (e2) { return ""; }
+              }
+            }
+
+            function b64enc(str) {
+              try {
+                return btoa(unescape(encodeURIComponent(String(str))));
+              } catch (e) {
+                return btoa(String(str));
+              }
+            }
+
+            /* ---------------- 执行命令（只要副作用） ---------------- */
             function exec(cmd) {
               return new Promise(function (resolve) {
                 if (!hasKsu()) { resolve({ errno: -1, stdout: "", stderr: "no ksu bridge" }); return; }
@@ -1651,33 +1712,149 @@ jobs:
                   done = true;
                   resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
                 };
+
+                // 1) 回调接口（官方 KernelSU / KernelSU-Next）
                 try {
-                  // 1) 新式 Promise 接口
-                  var r = window.ksu.exec(cmd, { cwd: MODDIR || "/" });
-                  if (r && typeof r.then === "function") {
-                    r.then(function (res) { finish(res.errno, res.stdout, res.stderr); })
-                     .catch(function (e) { finish(-1, "", String(e)); });
+                  var cbName = "__sphExec_" + Date.now() + "_" + (Math.random() * 1e6 | 0);
+                  var fired = false;
+                  window[cbName] = function (errno, stdout, stderr) {
+                    fired = true;
+                    try { delete window[cbName]; } catch (e) {}
+                    finish(errno | 0, stdout, stderr);
+                  };
+                  var r = window.ksu.exec(cmd, JSON.stringify({ cwd: MODDIR || "/" }), cbName);
+                  if (fired) return;                       // 同步回调，已经拿到结果
+                  if (r && typeof r.then === "function") { // Promise 接口
+                    r.then(function (res) {
+                      if (res && typeof res === "object") finish(res.errno | 0, res.stdout, res.stderr);
+                      else finish(0, res == null ? "" : String(res), "");
+                    }).catch(function (e) { finish(-1, "", String(e)); });
                     setTimeout(function () { finish(-1, "", "exec timeout"); }, 15000);
                     return;
                   }
-                  // 2) 回调接口
-                  if (r === undefined && window.ksu.exec.length >= 3) {
-                    window.__sphCb = function (errno, stdout, stderr) { finish(errno, stdout, stderr); };
-                    window.ksu.exec(cmd, JSON.stringify({ cwd: MODDIR || "/" }), "__sphCb");
+                  // 回调没同步触发，就靠它异步触发；超时兜底
+                  setTimeout(function () {
+                    try { delete window[cbName]; } catch (e) {}
+                    finish(-1, "", "exec timeout (callback never fired)");
+                  }, 8000);
+                  return;
+                } catch (e1) {
+                  // 三参数被拒（Nova），退到同步单参数
+                }
+
+                // 2) 同步单参数（Nova）—— 返回值只有最后一行，只当副作用确认用
+                try {
+                  var r2 = window.ksu.exec(cmd);
+                  if (r2 && typeof r2.then === "function") {
+                    r2.then(function (res) {
+                      if (res && typeof res === "object") finish(res.errno | 0, res.stdout, res.stderr);
+                      else finish(0, res == null ? "" : String(res), "");
+                    }).catch(function (e) { finish(-1, "", String(e)); });
                     setTimeout(function () { finish(-1, "", "exec timeout"); }, 15000);
                     return;
                   }
-                  // 3) 同步字符串接口
-                  finish(0, String(r == null ? "" : r), "");
-                } catch (e) {
-                  finish(-1, "", String(e));
+                  finish(0, r2 == null ? "" : String(r2), "");
+                  return;
+                } catch (e2) {
+                  finish(-1, "", String(e2));
                 }
               });
             }
 
+            /* ---------------- 读文件（拿完整内容） ---------------- */
+            //
+            // 顺序：
+            //   a) ksu.io() + FileInputStream + Base64 解码          —— Nova 实测可用
+            //   b) exec("base64 < path") 拿完整输出                  —— 其他管理器
+            //   c) exec("cat path")                                  —— 最后手段（只有最后一行）
+            //
+            function readFile(path) {
+              return new Promise(function (resolve) {
+
+                // a) io()
+                if (hasIO()) {
+                  try {
+                    var fis = window.ksu.io().FileInputStream();
+                    var id = fis.open(path);
+                    if (id) {
+                      var raw = fis.read(id);
+                      try { fis.close(id); } catch (e) {}
+                      var dec = b64dec(raw);
+                      if (dec !== "" || raw === "") {
+                        resolve({ ok: true, text: dec, via: "io" });
+                        return;
+                      }
+                    }
+                  } catch (e) {
+                    // 落到 b)
+                  }
+                }
+
+                // b) base64 命令
+                exec("base64 " + shqPath(path) + " 2>/dev/null")
+                  .then(function (res) {
+                    var txt = (res.stdout || "").replace(/\s+/g, "");
+                    if (txt.length > 0) {
+                      var dec2 = b64dec(txt);
+                      if (dec2 && dec2.indexOf("\uFFFD") < 0) {
+                        resolve({ ok: true, text: dec2, via: "base64" });
+                        return;
+                      }
+                    }
+                    // c) cat（会丢行，仅兜底）
+                    return exec("cat " + shqPath(path) + " 2>/dev/null").then(function (r3) {
+                      resolve({ ok: r3.errno === 0, text: r3.stdout || "", via: "cat" });
+                    });
+                  })
+                  .catch(function () { resolve({ ok: false, text: "", via: "none" }); });
+              });
+            }
+
+            /* ---------------- 判断文件是否存在 ---------------- */
+            function fileExists(path) {
+              return new Promise(function (resolve) {
+                if (hasIO()) {
+                  try {
+                    if (window.ksu.io().File(path).exists() === true) { resolve(true); return; }
+                  } catch (e) { /* 落到 exec */ }
+                }
+                // test 是内建命令，成功时无输出；用 && echo 打标记
+                exec("[ -e " + shqPath(path) + " ] && echo __yes || echo __no")
+                  .then(function (res) { resolve(/__yes/.test(res.stdout || "")); })
+                  .catch(function () { resolve(false); });
+              });
+            }
+
+            /* ---------------- 写文件 ---------------- */
+            function writeFile(path, text) {
+              return new Promise(function (resolve) {
+                if (hasIO()) {
+                  try {
+                    var fos = window.ksu.io().FileOutputStream();
+                    var id = fos.open(path, false);
+                    if (id) {
+                      fos.write(id, b64enc(text));
+                      try { fos.flush(id); } catch (e) {}
+                      try { fos.close(id); } catch (e) {}
+                      resolve({ ok: true, via: "io" });
+                      return;
+                    }
+                  } catch (e) { /* 落到 exec */ }
+                }
+                exec("printf %s " + shq(text) + " > " + shqPath(path))
+                  .then(function (res) { resolve({ ok: res.errno === 0, via: "exec" }); })
+                  .catch(function () { resolve({ ok: false, via: "none" }); });
+              });
+            }
+
+            /* ---------------- 路径转义 ---------------- */
+            function shqPath(p) {
+              return "'" + String(p).replace(/'/g, "'\\''") + "'";
+            }
+
             /* ---------------- Shell 转义 ---------------- */
             function shq(s) {
-              return "'" + String(s).replace(/'/g, "'\\''") + "'";
+              return shqPath(s);
             }
 
             /* ---------------- 解析 /proc 输出 ---------------- */
@@ -1765,19 +1942,18 @@ jobs:
             function refresh() {
               if (busy) return Promise.resolve();
               setBusy(true);
-              var script =
-                "if [ -e /proc/scene_hider ]; then echo '@@NODE@@ yes'; cat /proc/scene_hider; " +
-                "else echo '@@NODE@@ no'; fi; " +
-                "echo '@@UNAME@@ '$(uname -r)";
-              return exec(script).then(function (res) {
-                var text = res.stdout || "";
-                var nodeOk = /@@NODE@@\s*yes/.test(text);
-                var body = text.split("@@NODE@@")[1] || "";
-                body = body.replace(/^\s*(yes|no)\s*\n?/, "");
-                body = body.split("@@UNAME@@")[0];
-                var info = parseProc(body);
-                renderState(nodeOk, info, nodeOk ? body : "");
-                setBusy(false);
+              return fileExists(NODE_PATH).then(function (nodeOk) {
+                if (!nodeOk) {
+                  renderState(false, {}, "");
+                  setBusy(false);
+                  return null;
+                }
+                return readFile(NODE_PATH).then(function (r) {
+                  var body = (r.text || "").replace(/\s+$/, "");
+                  var info = parseProc(body);
+                  renderState(true, info, body);
+                  setBusy(false);
+                });
               }).catch(function (e) {
                 renderState(false, {}, "");
                 banner("执行失败：" + e, "err");
@@ -1785,30 +1961,118 @@ jobs:
               });
             }
 
+            /* ---------------- 写入内核节点 ---------------- */
+            //
+            // 注意：不能靠 shell 的退出码判断成功。
+            // 老版本 port_hider.c 的 write 回调在输入以 \n 结尾且被拆成两次 write 时
+            // 会把内部 count 减到 0 然后 return 0，而 write() 返回 0 在 POSIX 里
+            // 被 printf / dd / cat / sh 一律当失败（"Invalid argument"），
+            // 但数据其实已经写进去了。
+            //
+            // 所以：写 -> 回读 -> 比对，才认定成功。
+            //
+            function writeNode(cmdLine) {
+              return exec("echo " + shq(cmdLine) + " > " + shqPath(NODE_PATH) + " 2>/dev/null; true")
+                .then(function () {
+                  // 不管退出码，都回读一次
+                  return readFile(NODE_PATH);
+                });
+            }
+
+            function verifyEnabled(info, want) {
+              if (typeof want !== "boolean") return true;
+              return info.enabled === want;
+            }
+
+            function verifyPorts(info, want) {
+              if (!want || !want.length) return true;
+              if (!info.ports || info.ports.length !== want.length) return false;
+              for (var i = 0; i < want.length; i++) {
+                if (info.ports[i] !== want[i]) return false;
+              }
+              return true;
+            }
+
             /* ---------------- 写入配置 ---------------- */
             function writeConfig(enable, ports) {
-              var cmds = [];
-              if (ports && ports.length) {
-                cmds.push("echo " + shq("ports " + ports.join(",")) + " > /proc/scene_hider");
+              var steps = [];
+              if (ports && ports.length) steps.push("ports " + ports.join(","));
+              if (typeof enable === "boolean") steps.push(enable ? "enable" : "disable");
+              if (!steps.length) return Promise.resolve();
+
+              // 逐条下发，每条写完都回读校验，避免 "ports" 生效而 "enable" 没生效
+              var idx = 0;
+              function step() {
+                if (idx >= steps.length) return Promise.resolve(null);
+                var cmdLine = steps[idx++];
+                return writeNode(cmdLine).then(function (r) {
+                  var info = parseProc(r.text || "");
+                  var ok;
+                  if (cmdLine.indexOf("ports ") === 0) ok = verifyPorts(info, ports);
+                  else if (cmdLine === "enable") ok = info.enabled === true;
+                  else if (cmdLine === "disable") ok = info.enabled === false;
+                  else ok = true;
+
+                  if (!ok) {
+                    throw new Error("写入「" + cmdLine + "」后回读不一致，" +
+                                    "实际 ports=[" + (info.ports || []).join(",") + "] " +
+                                    "enabled=" + info.enabled);
+                  }
+                  return step();
+                });
               }
-              if (typeof enable === "boolean") {
-                cmds.push("echo " + shq(enable ? "enable" : "disable") + " > /proc/scene_hider");
-              }
-              cmds.push("cat /proc/scene_hider");
-              return exec(cmds.join("; ")).then(function (res) {
-                if (res.errno !== 0) throw new Error(res.stderr || ("退出码 " + res.errno));
-                // 顺手把配置持久化，重启后 post-fs-data 会重新应用
-                if (MODDIR) {
-                  var lines = [];
-                  if (typeof enable === "boolean") lines.push("ENABLED=" + (enable ? "1" : "0"));
-                  if (ports && ports.length) lines.push('PORTS="' + ports.join(",") + '"');
-                  if (lines.length) {
-                    var confPath = MODDIR + "/config.conf";
-                    var writeCmd = "printf " + shq(lines.join("\n") + "\n") + " > " + shq(confPath);
-                    exec(writeCmd);
+
+              return step().then(function () {
+                // 内核已生效，再把配置持久化，重启后 post-fs-data 会重新应用
+                if (!MODDIR) return null;
+                var lines = [];
+                if (typeof enable === "boolean") lines.push("ENABLED=" + (enable ? "1" : "0"));
+                if (ports && ports.length) lines.push('PORTS="' + ports.join(",") + '"');
+                if (!lines.length) return null;
+                return saveConfigFile(lines, enable, ports);
+              });
+            }
+
+            /* ---------------- 持久化到 config.conf ---------------- */
+            //
+            // config.conf 里还有注释和其他字段，不能整体覆盖。
+            // 只替换 ENABLED= 和 PORTS= 两行，保留注释。
+            //
+            function saveConfigFile(newLines, enable, ports) {
+              var confPath = MODDIR + "/config.conf";
+              return readFile(confPath).then(function (r) {
+                var text = r.text || "";
+                var lines = text.split("\n");
+                var seen = {};
+                var out = [];
+                for (var i = 0; i < lines.length; i++) {
+                  var line = lines[i];
+                  var m = line.match(/^\s*(ENABLED|PORTS)\s*=/);
+                  if (m) {
+                    var k = m[1];
+                    if (seen[k]) continue;              // 丢掉重复行
+                    seen[k] = 1;
+                    if (k === "ENABLED" && typeof enable === "boolean") {
+                      out.push("ENABLED=" + (enable ? "1" : "0"));
+                    } else if (k === "PORTS" && ports && ports.length) {
+                      out.push('PORTS="' + ports.join(",") + '"');
+                    } else {
+                      out.push(line);
+                    }
+                  } else {
+                    out.push(line);
                   }
                 }
-                return res;
+                // 缺的补上
+                if (!seen.ENABLED && typeof enable === "boolean") {
+                  out.push("ENABLED=" + (enable ? "1" : "0"));
+                }
+                if (!seen.PORTS && ports && ports.length) {
+                  out.push('PORTS="' + ports.join(",") + '"');
+                }
+                var body = out.join("\n");
+                if (body.charAt(body.length - 1) !== "\n") body += "\n";
+                return writeFile(confPath, body);
               });
             }
 
@@ -1872,14 +2136,21 @@ jobs:
                 return;
               }
               // 取模块目录（用于持久化 config.conf）
-              var guess = "/data/adb/modules/scene_port_hider";
-              exec("for d in /data/adb/modules/scene_port_hider /data/adb/modules_update/scene_port_hider; " +
-                   "do [ -d \"$d\" ] && echo \"$d\" && break; done")
-                .then(function (res) {
-                  var p = (res.stdout || "").trim().split("\n")[0];
-                  if (p) MODDIR = p;
-                  return refresh();
+              var candidates = [
+                "/data/adb/modules/scene_port_hider",
+                "/data/adb/modules_update/scene_port_hider"
+              ];
+              var findDir = function (i) {
+                if (i >= candidates.length) return Promise.resolve(null);
+                return fileExists(candidates[i]).then(function (yes) {
+                  if (yes) return candidates[i];
+                  return findDir(i + 1);
                 });
+              };
+              findDir(0).then(function (p) {
+                if (p) MODDIR = p;
+                return refresh();
+              });
             }
 
             if (document.readyState === "loading") {
@@ -1891,6 +2162,7 @@ jobs:
           </script>
           </body>
           </html>
+
           PHWEBHTML
           echo "[+] webroot/index.html $(wc -c < "$OUT/webroot/index.html") 字节"
 
