@@ -837,41 +837,77 @@ jobs:
             [ -f "$CI" ] && break
           done
           echo "[+] 初始化文件：$CI"
+          if [ -z "$CI" ] || [ ! -f "$CI" ]; then
+            echo "::error::找不到 ksu.c / core/init.c，无法接线 port_hider"
+            exit 1
+          fi
           if grep -q 'ksu_scene_port_hider_init' "$CI"; then
             echo "[=] 已接线"
           else
-            python3 - "$CI" <<'PHWIREINIT'
+            # 注意：这里必须 || exit 1。否则 python 失败后 CI 会静默继续，
+            # 最终编出一个「能开机但没有 hook」的内核，症状是 /proc/scene_hider
+            # 存在、读写正常，但 hit_connect 永远是 0。
+            python3 - "$CI" <<'PHWIREINIT' || exit 1
           import io, sys
+          import re
           p = sys.argv[1]
           s = io.open(p, encoding='utf-8').read()
 
+          # 锚点：kernelsu_init() 里那一行 "\tksu_selinux_hide_init();"
+          # 在 Nova builtin-new 的 ksu.c 里唯一存在（第 323 行）。
+          # 注意不能只写 'ksu_selinux_hide_init();' 不带上行首 tab，
+          # 否则可能匹配到别处；也不能去解析函数体（'static int __init'
+          # 中间的 __init 会让 'int\s+kernelsu_init' 这种正则直接失配）。
           anchor = "\tksu_selinux_hide_init();\n"
           n = s.count(anchor)
           if n != 1:
-              sys.stderr.write("[X] 锚点 ksu_selinux_hide_init 出现 %d 次，应为 1\n" % n)
+              sys.stderr.write(
+                  "[X] 锚点 '\\tksu_selinux_hide_init();' 出现 %d 次，应为 1\n" % n)
               sys.exit(1)
-          ins = anchor + (
-              "\n\t/* Scene Port Hider: 让普通 App 探测不到 Scene 端口 */\n"
-              "\tksu_scene_port_hider_init(NULL);\n")
-          s = s.replace(anchor, ins)
+
+          ins = (anchor
+                 + "\n"
+                 + "\t/* Scene Port Hider: 让普通 App 探测不到 Scene 端口 */\n"
+                 + "\tksu_scene_port_hider_init(NULL);\n")
+          s = s.replace(anchor, ins, 1)
+          print("[+] 锚点：ksu_selinux_hide_init();")
 
           # 头文件必须插在 kernel_includes.h 之后：
           # 之前插在 #include 区末尾会落进 #ifdef CONFIG_KSU_HACK_ARM64_BRANCH_LINK 块里，
           # 4.14 上该宏未定义，整个头被跳过，导致 ksu_scene_port_hider_init 未声明；
           # 插在 kernel_includes.h 之前又会让 linux/types.h 先于它被拉进，bool 重定义。
           inc = '#include "port_hider/port_hider.h"'
-          master = '#include "kernel_includes.h"'
           s = s.replace(inc + '\n', '')
+          masters = [l for l in ('#include "kernel_includes.h"',
+                                 '#include "ksu.h"',
+                                 '#include <linux/module.h>') if l in s]
+          if not masters:
+              sys.stderr.write("[X] 找不到可用的 #include 锚点\n")
+              sys.exit(1)
+          master = masters[0]
           if s.count(master) != 1:
-              sys.stderr.write("[X] kernel_includes.h 出现 %d 次，应为 1\n" % s.count(master))
+              sys.stderr.write("[X] %s 出现 %d 次，应为 1\n" % (master, s.count(master)))
               sys.exit(1)
           s = s.replace(master, master + '\n' + inc)
+          print("[+] include 锚点：%s" % master)
           io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
           print('[+] init 已接线')
           PHWIREINIT
           fi
           echo "--- 接线结果 ---"
-          grep -n 'scene_port_hider' "$CI"
+          grep -n 'scene_port_hider' "$CI" || true
+
+          echo
+          echo "--- 硬校验：接线必须真的落进文件 ---"
+          cnt_call=$(grep -c 'ksu_scene_port_hider_init(NULL);' "$CI" || true)
+          cnt_inc=$(grep -c 'port_hider/port_hider.h' "$CI" || true)
+          echo "    调用次数 = $cnt_call (应为 1)"
+          echo "    include 次数 = $cnt_inc (应为 1)"
+          if [ "$cnt_call" != "1" ] || [ "$cnt_inc" != "1" ]; then
+            echo "::error::port_hider 接线失败，拒绝继续构建"
+            exit 1
+          fi
+          echo "[OK] 接线已确认"
 
           echo
           echo "===== 3. hook 目标确认(应各为 1) ====="
