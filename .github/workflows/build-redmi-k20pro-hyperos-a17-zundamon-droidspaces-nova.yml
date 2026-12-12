@@ -542,6 +542,15 @@ jobs:
           chmod +x "$work/kptools"
           ls -lh "$work/kpimg" "$work/kptools"
 
+          # --- 修补 kpimg：绕过 has_wrapper 检查 ---
+          # 4.14 上 kpimg 探测到 syscall has_wrapper=0，导致
+          # sukisu_kpm_supercall_install 直接返回 -95，不再去查找
+          # __arm64_sys_truncate。内核侧已补该符号（fs/open.c），
+          # 这里把 0x1f590 的 cbz 改成 nop 让它继续往下走。
+          echo "[+] patching kpimg has_wrapper check"
+          python3 -c 'import struct,sys;p=sys.argv[1];d=bytearray(open(p,"rb").read());off=0x1f590;w=struct.unpack_from("<I",d,off)[0];print("[i] kpimg 0x%x = 0x%08x"%(off,w));assert w==0x34000400, "unexpected insn at 0x1f590: 0x%08x"%w;struct.pack_into("<I",d,off,0xD503201F);open(p,"wb").write(d);print("[+] patched has_wrapper check -> nop")' "$work/kpimg"
+          md5sum "$work/kpimg" | awk '{print "[i] kpimg md5: " $1}'
+
           echo "[+] kpimg info:"
           "$work/kptools" -k "$work/kpimg" 2>&1 | head -10 || true
 
