@@ -746,6 +746,41 @@ jobs:
           	return 0;
           }
 
+          /*
+           * 惰性补挂 /proc/net/tcp{6}。
+           *
+           * 为什么需要它：
+           *   /proc/net/tcp 是 net/ipv4/tcp_ipv4.c 通过 register_pernet_subsys()
+           *   建出来的，pernet 子系统的初始化排在 module_init 之后。
+           *   我们在 module_init 阶段跑 kern_path("/proc/net/tcp") 会直接拿到 -ENOENT
+           *   （实测 dmesg: kern_path(/proc/net/tcp) = -2），
+           *   那样两个 proc hook 全部挂空，proc_hooked 恒为 0。
+           *
+           * 做法：任何一次读写 /proc/scene_hider 时都检查一遍，没挂上就重试。
+           *   此时 /proc 一定已经就绪（调用者能打开 /proc/scene_hider 本身就证明这点），
+           *   所以这里几乎一定成功。挂上了就不再重试。
+           *   加 sph_proc_hook_lock 是为了防止并发双击 / 脚本并发写时重复挂。
+           */
+          static DEFINE_MUTEX(sph_proc_hook_lock);
+
+          static void sph_try_late_proc_hook(void)
+          {
+          	if (orig_tcp4_seq_show && orig_tcp6_seq_show)
+          		return;		/* 都挂上了 */
+
+          	mutex_lock(&sph_proc_hook_lock);
+
+          	if (!orig_tcp4_seq_show)
+          		sph_hook_proc_show("/proc/net/tcp", &orig_tcp4_seq_show,
+          				   sph_tcp4_seq_show, "tcp4");
+
+          	if (!orig_tcp6_seq_show)
+          		sph_hook_proc_show("/proc/net/tcp6", &orig_tcp6_seq_show,
+          				   sph_tcp6_seq_show, "tcp6");
+
+          	mutex_unlock(&sph_proc_hook_lock);
+          }
+
           static void sph_unhook_proc_show(const char *path,
           				 int (*orig)(struct seq_file *, void *))
           {
@@ -775,6 +810,9 @@ jobs:
           static int sph_show(struct seq_file *m, void *v)
           {
           	int i;
+
+          	/* 第一次被读时 /proc 早就好了，把 module_init 阶段没挂上的补上 */
+          	sph_try_late_proc_hook();
 
           	seq_printf(m, "abi: %d\n", SPH_ABI_VERSION);
           	seq_printf(m, "enabled: %d\n", sph_enabled);
@@ -825,6 +863,9 @@ jobs:
           	char *buf, *cmd, *arg;
           	size_t orig_len = count;
           	size_t len;
+
+          	/* 写的时候也顺手补一次，保证第一次写 uids 之前钩子已经就位 */
+          	sph_try_late_proc_hook();
 
           	if (count == 0 || count >= 512)
           		return -EINVAL;
@@ -2005,38 +2046,74 @@ jobs:
             }
 
             /* ---------------- 命令执行 ---------------- */
-            // 模块管理器提供三种桥接调用方式，从新到旧依次尝试。
+            /* 管理器把 Java 对象挂成 window.ksu，协议以官方 kernelsu npm 包为准：
+             *   ksu.exec(cmd, JSON.stringify(options), callbackName)
+             *     -> callbackName(errno, stdout, stderr) 异步回调；返回值无意义
+             *   ksu.listPackages(type)  -> 同步返回 JSON 字符串
+             *   ksu.getPackagesInfo(pkgs)-> 同步返回 JSON 字符串（参数是 JSON 字符串）
+             * 注意第二个参数必须是字符串，传对象会 ClassCastException。 */
+
+            var execSeq = 0;
+
             function exec(cmd) {
               return new Promise(function (resolve) {
                 if (!hasKsu()) { resolve({ errno: -1, stdout: "", stderr: "no ksu bridge" }); return; }
+
+                var cbName = "sph_exec_cb_" + (Date.now()) + "_" + (execSeq++);
                 var done = false;
+                var timer = null;
+
                 var finish = function (errno, stdout, stderr) {
                   if (done) return;
                   done = true;
-                  resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
+                  if (timer) { clearTimeout(timer); timer = null; }
+                  try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+                  resolve({
+                    errno: (typeof errno === "number" ? errno : -1),
+                    stdout: (stdout == null ? "" : String(stdout)),
+                    stderr: (stderr == null ? "" : String(stderr))
+                  });
                 };
+
+                window[cbName] = function (errno, stdout, stderr) { finish(errno, stdout, stderr); };
+
+                var opts = JSON.stringify({ cwd: MODDIR || "/" });
+                var ret = null;
                 try {
-                  // 1) 新式 Promise 接口
-                  var r = window.ksu.exec(cmd, { cwd: MODDIR || "/" });
-                  if (r && typeof r.then === "function") {
-                    r.then(function (res) { finish(res.errno, res.stdout, res.stderr); })
-                     .catch(function (e) { finish(-1, "", String(e)); });
-                    setTimeout(function () { finish(-1, "", "exec timeout"); }, 20000);
-                    return;
-                  }
-                  // 2) 回调接口
-                  if (r === undefined && window.ksu.exec.length >= 3) {
-                    window.__sphCb = function (errno, stdout, stderr) { finish(errno, stdout, stderr); };
-                    window.ksu.exec(cmd, JSON.stringify({ cwd: MODDIR || "/" }), "__sphCb");
-                    setTimeout(function () { finish(-1, "", "exec timeout"); }, 20000);
-                    return;
-                  }
-                  // 3) 同步字符串接口
-                  finish(0, String(r == null ? "" : r), "");
+                  ret = window.ksu.exec(cmd, opts, cbName);
                 } catch (e) {
-                  finish(-1, "", String(e));
+                  finish(-1, "", "ksu.exec threw: " + e);
+                  return;
                 }
+
+                /* 若管理器直接返回了字符串（老版本同步实现），直接当成 stdout */
+                if (ret !== null && ret !== undefined && !done) {
+                  finish(0, ret, "");
+                  return;
+                }
+
+                timer = setTimeout(function () { finish(-1, "", "exec timeout: " + cmd); }, 30000);
               });
+            }
+
+            /* 同步调用，失败返回 null */
+            function ksuSync(name, arg) {
+              if (!hasKsu()) return null;
+              try {
+                var fn = window.ksu[name];
+                if (typeof fn !== "function") return null;
+                var r = (typeof arg === "undefined") ? fn.call(window.ksu) : fn.call(window.ksu, arg);
+                if (r === null || r === undefined) return null;
+                return (typeof r === "string") ? r : String(r);
+              } catch (e) {
+                return null;
+              }
+            }
+
+            function jsonParse(s, dflt) {
+              if (s === null) return dflt;
+              try { var v = JSON.parse(s); return (v === null || v === undefined) ? dflt : v; }
+              catch (e) { return dflt; }
             }
 
             /* ---------------- Shell 转义 ---------------- */
@@ -2220,17 +2297,59 @@ jobs:
               return out;
             }
 
+            /* 把 listPackages/getPackagesInfo 返回的对象数组归一成 {pkg,label,uid} */
+            function normalizePkgs(arr) {
+              var out = [];
+              if (!arr || typeof arr.length !== "number") return out;
+              for (var i = 0; i < arr.length; i++) {
+                var o = arr[i];
+                if (!o) continue;
+                var pkg = String(o.packageName || o.package || o.pkg || "").trim();
+                var uid = parseInt(o.uid != null ? o.uid : o.userId, 10);
+                if (!pkg) continue;
+                if (!(uid > 0)) continue;
+                var label = String(o.appLabel || o.label || pkg).trim() || pkg;
+                out.push({ pkg: pkg, uid: uid, label: label });
+              }
+              out.sort(function (a, b) { return a.label.localeCompare(b.label) || (a.uid - b.uid); });
+              return out;
+            }
+
             function loadApps() {
               $("appList").innerHTML = '<div class="empty">正在读取已安装应用…</div>';
+
+              /* 1) 先用管理器自己的包管理接口：同步、快、带应用名 */
+              var raw = ksuSync("listPackages", 1);
+              if (raw === null) raw = ksuSync("listPackages", "1");
+              var list = normalizePkgs(jsonParse(raw, null));
+              if (list.length) {
+                apps = list;
+                renderApps();
+                return Promise.resolve();
+              }
+
+              /* 2) 退到 getPackagesInfo（需要先有包名清单） */
+              var infoRaw = ksuSync("getPackagesInfo", JSON.stringify([]));
+              var infoList = normalizePkgs(jsonParse(infoRaw, null));
+              if (infoList.length) {
+                apps = infoList;
+                renderApps();
+                return Promise.resolve();
+              }
+
+              /* 3) 最后退到 shell */
               return exec(APPS_SCRIPT).then(function (res) {
                 apps = parseApps(res.stdout);
                 if (!apps.length) {
-                  $("appList").innerHTML = '<div class="empty">没读到应用。可能 pm 被限制了，或者没有任何第三方应用。</div>';
+                  var hint = (res.stderr || "").trim();
+                  $("appList").innerHTML = '<div class="empty">没读到应用。' +
+                    (hint ? '<br><code>' + escapeHtml(hint.slice(0, 200)) + '</code>' : '可能 pm 被限制了，或者没有任何第三方应用。') +
+                    '</div>';
                   return;
                 }
                 renderApps();
               }).catch(function (e) {
-                $("appList").innerHTML = '<div class="empty">读取失败：' + e + '</div>';
+                $("appList").innerHTML = '<div class="empty">读取失败：' + escapeHtml(e) + '</div>';
               });
             }
 
@@ -2411,15 +2530,28 @@ jobs:
                 banner("当前环境没有模块桥接接口。请从模块管理器中打开本页面。", "err");
                 return;
               }
-              // 取模块目录（用于持久化 config.conf）
-              exec("for d in /data/adb/modules/scene_port_hider /data/adb/modules_update/scene_port_hider; " +
-                   "do [ -d \"$d\" ] && echo \"$d\" && break; done")
-                .then(function (res) {
+
+              // 模块目录优先问管理器要，拿不到再扫文件系统；任何一步失败都不阻断后续
+              var mi = jsonParse(ksuSync("moduleInfo"), null);
+              if (mi && typeof mi.moduleDir === "string" && mi.moduleDir) MODDIR = mi.moduleDir;
+
+              var probe = MODDIR ? Promise.resolve() :
+                exec("for d in /data/adb/modules/scene_port_hider /data/adb/modules_update/scene_port_hider; " +
+                     "do [ -d \"$d\" ] && echo \"$d\" && break; done").then(function (res) {
                   var p = (res.stdout || "").trim().split("\n")[0];
                   if (p) MODDIR = p;
-                  return refresh();
-                })
-                .then(function () { return loadApps(); });
+                }).catch(function () {});
+
+              probe.then(function () {
+                if (!MODDIR) MODDIR = "/data/adb/modules/scene_port_hider";
+                return refresh();
+              }).catch(function (e) {
+                banner("读取状态失败：" + e, "err");
+              }).then(function () {
+                return loadApps();
+              }).catch(function (e) {
+                $("appList").innerHTML = '<div class="empty">读取应用失败：' + escapeHtml(e) + '</div>';
+              });
             }
 
             if (document.readyState === "loading") {
