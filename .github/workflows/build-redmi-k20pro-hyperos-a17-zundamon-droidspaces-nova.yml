@@ -305,25 +305,38 @@ jobs:
           path: rej_out
           if-no-files-found: ignore
 
-      - name: Deploy Scene Port Hider (kernel)
-        shell: bash
+
+      # === STEP deploy-sources ===
+      - name: Deploy Scene Port Hider sources
         run: |
           set -euo pipefail
-          cd $GITHUB_WORKSPACE/device_kernel
+          cd "$GITHUB_WORKSPACE/device_kernel"
 
-          PH="KernelSU/kernel/port_hider"
-          echo "===== 部署 Scene Port Hider 内核补丁 ====="
-
-          if [ ! -d "KernelSU/kernel" ]; then
-            echo "[!] KernelSU/kernel 不存在"
-            ls -la | head -30
-            find . -maxdepth 3 -type d -name kernel -path '*KernelSU*' 2>/dev/null | head
+          # Nova 的 manual 方式下 KernelSU 克隆在仓库根，内核侧用符号链接接进来；
+          # 老版 BakaSU 的 shell 方式是直接克隆到 device_kernel/KernelSU/kernel。
+          # 两种情况都要能定位，定位不到就明确报错，不要默默往下走。
+          KSU=""
+          for c in "KernelSU/kernel" "$GITHUB_WORKSPACE/KernelSU/kernel"; do
+            if [ -f "$c/Makefile" ] && [ -f "$c/ksu.c" ]; then KSU="$c"; break; fi
+          done
+          if [ -z "$KSU" ]; then
+            echo "[X] 找不到 KernelSU 内核源码目录"
+            echo "    device_kernel 下："
+            ls -la | head -20
+            echo "    仓库根下："
+            ls -la "$GITHUB_WORKSPACE" | head -20
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -name ksu.c 2>/dev/null | head
             exit 1
           fi
+          KSU="$(cd "$KSU" && pwd)"
+          echo "[+] KernelSU 内核源码：$KSU"
+          echo "$KSU" > "$GITHUB_WORKSPACE/.ksu_kernel_dir"
 
+          PH="$KSU/port_hider"
+          rm -rf "$PH"
           mkdir -p "$PH"
 
-          cat > $PH/port_hider.h <<'PHSRCHEADER'
+          cat > "$PH/port_hider.h" <<'PHHDR'
           /* SPDX-License-Identifier: GPL-2.0-only */
           /*
            * Scene Port Hider —— 让普通 App 探测不到 Scene 的本地控制端口
@@ -343,7 +356,8 @@ jobs:
           /*
            * 对要防的进程，connect() 的目标被换成这个端口。
            * 选 1 的原因：TCP/UDP 上肯定没人监听，且属于特权端口，
-           * 普通 App 无从"顺手"把它占掉，行为稳定。 */
+           * 普通 App 无从“顺手”把它占掉，行为稳定。
+           */
           #define SPH_SINK_PORT 1
 
           /* *hooked 返回实际挂上的 hook 数，方便验证 */
@@ -351,9 +365,9 @@ jobs:
           void ksu_scene_port_hider_exit(void);
 
           #endif /* __KSU_SCENE_PORT_HIDER_H */
-          PHSRCHEADER
+          PHHDR
 
-          cat > $PH/port_hider.c <<'PHSRCCFILE'
+          cat > "$PH/port_hider.c" <<'PHSRC'
           // SPDX-License-Identifier: GPL-2.0-only
           /*
            * Scene Port Hider —— 让普通 App 探测不到 Scene 的本地控制端口
@@ -378,7 +392,10 @@ jobs:
            * --------
            * 对要防的进程，把目标端口换成 SPH_SINK_PORT(1) 再交给原函数。
            * 这样 connect() 返回 ECONNREFUSED —— 与探测一个真空端口完全一样，
-           * 不会像直接返回 EPERM 那样"告诉对方这里被拦了"。
+           * 不会像直接返回 EPERM 那样“告诉对方这里被拦了”。
+           *
+           * 注意：本文件是独立的编译单元（见 KernelSU/kernel/Makefile 的
+           * kernelsu-y += port_hider/port_hider.o），不参与 ksu.c 的 unity build。
            */
 
           #include <linux/kernel.h>
@@ -393,6 +410,12 @@ jobs:
           #include <linux/in.h>
           #include <linux/in6.h>
 
+          /*
+           * 必须显式包含：本文件是独立编译单元，不会被 ksu.c 的 unity build 带进
+           * ksu.c 那些头文件的作用域。
+           *  - sizeof(struct sock) 需要完整的 struct proto 定义
+           *  - security/selinux/include/security.h 提供 enforcing_enabled()
+           */
           #include <net/sock.h>
           #include <net/inet_sock.h>
           #include <net/tcp.h>
@@ -400,13 +423,25 @@ jobs:
           #include <net/ip.h>
           #include <net/ipv6.h>
 
-          #include "../policy/allowlist.h"
+          #include <security.h>
 
           #include "port_hider.h"
 
-          #ifdef CONFIG_SECURITY_SELINUX
-          extern int selinux_enforcing;
+          /*
+           * 不包含 KernelSU 的任何头文件：Nova 的 policy/allowlist.h 会连带拉进
+           * app_profile.h 等一串依赖，而本文件是独立编译单元，只要一个函数原型。
+           *
+           * ksu_is_allow_uid_for_current() 是 allowlist.h:36 的宏
+           *     #define ksu_is_allow_uid_for_current(uid) unlikely(__ksu_is_allow_uid_for_current(uid))
+           * 底层符号由 policy/allowlist.c 定义，内核里全局可见，这里直接 extern 声明即可。
+           */
+          extern bool __ksu_is_allow_uid_for_current(uid_t uid);
+
+          #ifndef unlikely
+          #define unlikely(x) __builtin_expect(!!(x), 0)
           #endif
+
+          #define sph_uid_is_allowed(uid) unlikely(__ksu_is_allow_uid_for_current(uid))
 
           /* .data 里的普通全局变量，非 const */
           extern struct proto tcp_prot;
@@ -414,6 +449,10 @@ jobs:
           extern struct proto tcpv6_prot;
           extern struct proto udpv6_prot;
 
+          /*
+           * 以下四个原函数指针不需要 EXPORT_SYMBOL：它们不是直接引用的符号，
+           * 而是在 ksu_scene_port_hider_init() 里从 prot->connect 读出来的地址。
+           */
           static int (*orig_tcp_v4_connect)(struct sock *sk, struct sockaddr *uaddr,
           				  int addr_len);
           static int (*orig_ip4_dgram_connect)(struct sock *sk, struct sockaddr *uaddr,
@@ -432,6 +471,7 @@ jobs:
           static int sph_port_count = 4;
 
           static atomic64_t sph_hit_connect = ATOMIC64_INIT(0);
+          static atomic64_t sph_hit_skipped = ATOMIC64_INIT(0);
 
           static bool sph_port_is_protected(unsigned short port)
           {
@@ -458,10 +498,16 @@ jobs:
           	return 0;
           }
 
+          /*
+           * 4.14 没有 selinux_enforcing 这个全局变量（它在 4.17 被删掉，挪进了
+           * struct selinux_state）。正确接口是 security.h 里的 enforcing_enabled()。
+           * CONFIG_SECURITY_SELINUX_DEVELOP=y 时它是真的读 state->enforcing，
+           * =n 时恒返回 true —— 两种情况下语义都对。
+           */
           static bool sph_selinux_enforcing(void)
           {
           #ifdef CONFIG_SECURITY_SELINUX
-          	return selinux_enforcing != 0;
+          	return enforcing_enabled(&selinux_state);
           #else
           	return true;
           #endif
@@ -486,7 +532,7 @@ jobs:
           	if (uid.val == 0 || uid.val == 1000 || uid.val == 2000)
           		return true;
 
-          	if (ksu_is_allow_uid_for_current(uid.val))
+          	if (sph_uid_is_allowed(uid.val))
           		return true;
 
           	if (task->tgid == 1)
@@ -572,6 +618,8 @@ jobs:
           	seq_printf(m, "\n");
           	seq_printf(m, "hit_connect: %lld\n",
           		   (long long)atomic64_read(&sph_hit_connect));
+          	seq_printf(m, "hit_skipped_uid0: %lld\n",
+          		   (long long)atomic64_read(&sph_hit_skipped));
           	return 0;
           }
 
@@ -658,7 +706,7 @@ jobs:
           /* 初始化 / 卸载                                                       */
           /* ------------------------------------------------------------------ */
 
-          int __init ksu_scene_port_hider_init(int *hooked)
+          int ksu_scene_port_hider_init(int *hooked)
           {
           	int n = 0;
 
@@ -690,7 +738,7 @@ jobs:
           	return 0;
           }
 
-          void __exit ksu_scene_port_hider_exit(void)
+          void ksu_scene_port_hider_exit(void)
           {
           	WRITE_ONCE(tcp_prot.connect, orig_tcp_v4_connect);
           	WRITE_ONCE(udp_prot.connect, orig_ip4_dgram_connect);
@@ -704,71 +752,145 @@ jobs:
 
           	pr_info("scene_hider: unloaded\n");
           }
-          PHSRCCFILE
+          PHSRC
 
-          cat > $PH/Makefile <<'PHSRCMKFILE'
-          ccflags-y += -I$(srctree)/drivers/kernelsu
-          ccflags-y += -I$(src)/../..
-          ccflags-y += -Wno-strict-prototypes -Wno-implicit-function-declaration
-          ccflags-y += -Wno-missing-prototypes -Wno-declaration-after-statement
-          obj-$(CONFIG_KSU) += port_hider.o
-          PHSRCMKFILE
+          cat > "$PH/Makefile" <<'PHMK'
+          obj-y += port_hider.o
 
+          ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
+          ccflags-y += -I$(srctree)/include -I$(srctree)/include/uapi
+          ccflags-y += -Wno-declaration-after-statement
+          ccflags-y += -Wno-implicit-function-declaration
+          ccflags-y += -Wno-missing-prototypes
+          ccflags-y += -Wno-strict-prototypes
+          ccflags-y += -Wno-unused-function
+          PHMK
 
-          K="KernelSU/kernel/Kbuild"
-          if grep -q 'port_hider/port_hider.o' "$K"; then
-            echo "[=] Kbuild 已登记"
-          else
-            echo 'kernelsu-objs += port_hider/port_hider.o' >> "$K"
-            echo "[+] Kbuild 已追加 port_hider"
-          fi
-          tail -4 "$K"
+          echo "[+] 已写入："
+          ls -la "$PH"
+          wc -l "$PH/port_hider.c" "$PH/port_hider.h"
 
-          CI="KernelSU/kernel/core/init.c"
+      # === STEP wire ===
+      - name: Wire Scene Port Hider into build
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/device_kernel"
+          KSU="$(cat "$GITHUB_WORKSPACE/.ksu_kernel_dir")"
+          echo "[+] KSU=$KSU"
+
+          echo "===== 1. 登记 port_hider.o ====="
+          MK="$KSU/Makefile"
+          python3 - "$MK" <<'PHWIREMK'
+          import io, sys
+          p = sys.argv[1]
+          s = io.open(p, encoding='utf-8').read()
+          changed = []
+
+          # 1) 登记 port_hider.o。Nova(builtin-new) 是 unity build：kernelsu-y := ksu.o
+          line = 'kernelsu-y += port_hider/port_hider.o'
+          if line not in s:
+              for a in ['kernelsu-y := ksu.o', 'kernelsu-objs +=', '## For susfs stuff ##']:
+                  if s.count(a) == 1:
+                      if a == '## For susfs stuff ##':
+                          s = s.replace(a, line + '\n\n' + a)
+                      else:
+                          s = s.replace(a, a + '\n' + line)
+                      changed.append('objs:' + a)
+                      break
+              else:
+                  sys.stderr.write('[X] 在 Makefile 里找不到唯一锚点\n')
+                  sys.exit(1)
+
+          # 2) 4.14 的子目录拿不到子目录 ccflags-y，头搜索路径必须在顶层 EXTRA_CFLAGS 里加
+          extra = ('## Scene Port Hider: 4.14 上子目录拿不到子目录 ccflags-y，统一在这里加\n'
+                   'EXTRA_CFLAGS += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include\n'
+                   'EXTRA_CFLAGS += -I$(srctree)/include -I$(srctree)/include/uapi\n')
+          if 'Scene Port Hider: 4.14' not in s:
+              anchor = '## For susfs stuff ##'
+              if s.count(anchor) == 1:
+                  s = s.replace(anchor, extra + '\n' + anchor)
+              else:
+                  s = s.rstrip('\n') + '\n\n' + extra
+              changed.append('EXTRA_CFLAGS')
+
+          io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          print('[+] 改动：' + (', '.join(changed) if changed else '无(已就绪)'))
+          PHWIREMK
+          grep -n 'port_hider' "$MK"
+
+          echo
+          echo "===== 2. init.c 接线 ====="
+          # Nova 是 unity build，初始化在 ksu.c 的 kernelsu_init()，不在 core/init.c
+          for CI in "$KSU/ksu.c" "$KSU/core/init.c"; do
+            [ -f "$CI" ] && break
+          done
+          echo "[+] 初始化文件：$CI"
           if grep -q 'ksu_scene_port_hider_init' "$CI"; then
-            echo "[=] init.c 已接线"
+            echo "[=] 已接线"
           else
-
-          cat > /tmp/ph_wire_init.py <<'PHWIREINIT'
-          import sys, io
+            python3 - "$CI" <<'PHWIREINIT'
+          import io, sys
           p = sys.argv[1]
           s = io.open(p, encoding='utf-8').read()
 
-          anchor = "    ksu_selinux_hide_init();\n"
+          anchor = "\tksu_selinux_hide_init();\n"
           n = s.count(anchor)
           if n != 1:
-              sys.stderr.write("anchor count=%d, abort\n" % n)
+              sys.stderr.write("[X] 锚点 ksu_selinux_hide_init 出现 %d 次，应为 1\n" % n)
               sys.exit(1)
-
-          ins = anchor + ("\n    /* Scene Port Hider: 让普通 App 探测不到 Scene 端口 */\n"
-                          "    ksu_scene_port_hider_init(NULL);\n")
+          ins = anchor + (
+              "\n\t/* Scene Port Hider: 让普通 App 探测不到 Scene 端口 */\n"
+              "\tksu_scene_port_hider_init(NULL);\n")
           s = s.replace(anchor, ins)
 
+          # 头文件必须插在 kernel_includes.h 之后：
+          # 之前插在 #include 区末尾会落进 #ifdef CONFIG_KSU_HACK_ARM64_BRANCH_LINK 块里，
+          # 4.14 上该宏未定义，整个头被跳过，导致 ksu_scene_port_hider_init 未声明；
+          # 插在 kernel_includes.h 之前又会让 linux/types.h 先于它被拉进，bool 重定义。
           inc = '#include "port_hider/port_hider.h"'
-          if inc not in s:
-              lines = s.split('\n')
-              last = max(i for i, l in enumerate(lines) if l.startswith('#include '))
-              lines.insert(last + 1, '\n' + inc)
-              s = '\n'.join(lines)
-
-          io.open(p, 'w', encoding='utf-8').write(s)
-          print("[+] init.c patched")
+          master = '#include "kernel_includes.h"'
+          s = s.replace(inc + '\n', '')
+          if s.count(master) != 1:
+              sys.stderr.write("[X] kernel_includes.h 出现 %d 次，应为 1\n" % s.count(master))
+              sys.exit(1)
+          s = s.replace(master, master + '\n' + inc)
+          io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          print('[+] init 已接线')
           PHWIREINIT
+          fi
+          echo "--- 接线结果 ---"
+          grep -n 'scene_port_hider' "$CI"
 
-            python3 /tmp/ph_wire_init.py "$CI"
+          echo
+          echo "===== 3. hook 目标确认(应各为 1) ====="
+          printf "tcp_prot   : "; grep -cE '^struct proto tcp_prot = \{' net/ipv4/tcp_ipv4.c || true
+          printf "udp_prot   : "; grep -cE '^struct proto udp_prot = \{' net/ipv4/udp.c || true
+          printf "tcpv6_prot : "; grep -cE '^struct proto tcpv6_prot = \{' net/ipv6/tcp_ipv6.c || true
+          printf "udpv6_prot : "; grep -cE '^struct proto udpv6_prot = \{' net/ipv6/udp.c || true
+
+          echo
+          echo "===== 4. 前置条件确认 ====="
+          OUT="${GITHUB_WORKSPACE}/device_kernel/out/.config"
+          [ -f "$OUT" ] || OUT="$(dirname "$KSU")/out/.config"
+          echo "config: $OUT"
+          # Nova 的 Kconfig 比 BakaSU 多出 KSU_LSM_SECURITY_HOOKS 等项，
+          # 若 .config 里没有，后面 make 的 silentoldconfig 会进交互模式直接失败。
+          NEWCFG='CONFIG_KSU_LSM_SECURITY_HOOKS'
+          if [ -f "$OUT" ] && ! grep -q "^$NEWCFG=" "$OUT"; then
+            echo "$NEWCFG=n" >> "$OUT"
+            echo "[+] 已补 $NEWCFG=n"
+            ( cd "${GITHUB_WORKSPACE}/device_kernel" && \
+              make O=out ARCH=arm64 olddefconfig >/dev/null 2>&1 || true )
+          fi
+          grep -E '^CONFIG_KSU=|^CONFIG_KSU_LSM_SECURITY_HOOKS=|^CONFIG_SECURITY_SELINUX=|^CONFIG_SECURITY_SELINUX_DEVELOP=' "$OUT" || true
+          if ! grep -q '^CONFIG_SECURITY_SELINUX_DEVELOP=y' "$OUT"; then
+            echo "[!] CONFIG_SECURITY_SELINUX_DEVELOP 没开：enforcing_enabled() 会恒返回 true，"
+            echo "    permissive 的系统进程也会被拦。功能仍可用，但请知悉。"
           fi
 
-          echo "--- init.c 接线结果 ---"
-          grep -n 'scene_port_hider\|port_hider.h' "$CI"
+          echo "===== 完成 ====="
 
-          echo ""
-          echo "--- hook 目标确认(应各为 1) ---"
-          printf "tcp_prot   : "; grep -cE '^struct proto tcp_prot = ' net/ipv4/tcp_ipv4.c || true
-          printf "udp_prot   : "; grep -cE '^struct proto udp_prot = ' net/ipv4/udp.c || true
-          printf "tcpv6_prot : "; grep -cE '^struct proto tcpv6_prot = ' net/ipv6/tcp_ipv6.c || true
-          printf "udpv6_prot : "; grep -cE '^struct proto udpv6_prot = ' net/ipv6/udp.c || true
 
-          echo "===== 内核补丁完成 ====="
 
       - name: Extra Kernel Options
         run: |
