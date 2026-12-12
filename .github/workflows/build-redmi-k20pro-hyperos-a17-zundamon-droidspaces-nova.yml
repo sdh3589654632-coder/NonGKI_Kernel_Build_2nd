@@ -1,7 +1,7 @@
 name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, Droidspaces, SukiSU Nova)
 
 # [Nova 试验版] 管理器由 BakaSU 改为 SukiSU Nova,其余沿用下面的包2配置
-# 包2: SUSFS 2.4.0 + NoMount + BTF + DroidSpaces
+# 包2: SUSFS 2.4.0 + NoMount + DroidSpaces
 # 内核分支 zundamon-evo-mountapi (含 5.2 新挂载接口)
 # 包含本地修复:
 #   1. susfs_run_sus_path_loop 的 SRCU 锁内 kern_path 问题 (睡死)
@@ -304,6 +304,471 @@ jobs:
           name: susfs-rej-files
           path: rej_out
           if-no-files-found: ignore
+
+      - name: Deploy Scene Port Hider (kernel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+
+          PH="KernelSU/kernel/port_hider"
+          echo "===== 部署 Scene Port Hider 内核补丁 ====="
+
+          if [ ! -d "KernelSU/kernel" ]; then
+            echo "[!] KernelSU/kernel 不存在"
+            ls -la | head -30
+            find . -maxdepth 3 -type d -name kernel -path '*KernelSU*' 2>/dev/null | head
+            exit 1
+          fi
+
+          mkdir -p "$PH"
+
+          cat > $PH/port_hider.h <<'PHSRCHEADER'
+          /* SPDX-License-Identifier: GPL-2.0-only */
+          /*
+           * Scene Port Hider —— 让普通 App 探测不到 Scene 的本地控制端口
+           */
+
+          #ifndef __KSU_SCENE_PORT_HIDER_H
+          #define __KSU_SCENE_PORT_HIDER_H
+
+          #include <linux/types.h>
+
+          #define SPH_ABI_VERSION 1
+
+          /* 默认保护的 Scene 端口；实测本机开的是 8765(IPv4) 与 8788(IPv6) */
+          #define SPH_DEFAULT_PORTS { 8765, 8788, 14731, 14754 }
+          #define SPH_MAX_PORTS 16
+
+          /*
+           * 对要防的进程，connect() 的目标被换成这个端口。
+           * 选 1 的原因：TCP/UDP 上肯定没人监听，且属于特权端口，
+           * 普通 App 无从"顺手"把它占掉，行为稳定。 */
+          #define SPH_SINK_PORT 1
+
+          /* *hooked 返回实际挂上的 hook 数，方便验证 */
+          int ksu_scene_port_hider_init(int *hooked);
+          void ksu_scene_port_hider_exit(void);
+
+          #endif /* __KSU_SCENE_PORT_HIDER_H */
+          PHSRCHEADER
+
+          cat > $PH/port_hider.c <<'PHSRCCFILE'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /*
+           * Scene Port Hider —— 让普通 App 探测不到 Scene 的本地控制端口
+           *
+           * 为什么不用 syscall hook
+           * ----------------------
+           * 4.14 的 SYSCALL_DEFINE3(connect,...) 是普通函数(SyS_connect)，但它没有
+           * EXPORT_SYMBOL；而 KernelSU 的 ksu_syscall_table_hook() 依赖的
+           * hook/arm64/syscall_hook.o 只在 CONFIG_KSU_TRACEPOINT_HOOK=y 且内核为
+           * GKI 2.0 时才编译 —— 本机 4.14 Non-GKI 两样都不满足。
+           *
+           * 为什么改 proto 表
+           * ----------------
+           * struct proto tcp_prot / udp_prot 是 .data 里的普通全局变量(非 const)，
+           * 且都是 EXPORT_SYMBOL 的。inet_stream_connect() 与 inet_dgram_connect()
+           * 最终都会走 sk->sk_prot->connect，所以只换这两个指针就覆盖了
+           * IPv4/IPv6 × TCP/UDP 的全部 connect 路径。
+           * （inet_stream_ops 是 const 且在 .rodata，STRICT_KERNEL_RWX=y 下不可写，
+           * 所以不去碰它。）
+           *
+           * 伪装策略
+           * --------
+           * 对要防的进程，把目标端口换成 SPH_SINK_PORT(1) 再交给原函数。
+           * 这样 connect() 返回 ECONNREFUSED —— 与探测一个真空端口完全一样，
+           * 不会像直接返回 EPERM 那样"告诉对方这里被拦了"。
+           */
+
+          #include <linux/kernel.h>
+          #include <linux/slab.h>
+          #include <linux/string.h>
+          #include <linux/seq_file.h>
+          #include <linux/proc_fs.h>
+          #include <linux/uaccess.h>
+          #include <linux/sched.h>
+          #include <linux/sched/signal.h>
+          #include <linux/version.h>
+          #include <linux/in.h>
+          #include <linux/in6.h>
+
+          #include <net/sock.h>
+          #include <net/inet_sock.h>
+          #include <net/tcp.h>
+          #include <net/udp.h>
+          #include <net/ip.h>
+          #include <net/ipv6.h>
+
+          #include "../policy/allowlist.h"
+
+          #include "port_hider.h"
+
+          #ifdef CONFIG_SECURITY_SELINUX
+          extern int selinux_enforcing;
+          #endif
+
+          /* .data 里的普通全局变量，非 const */
+          extern struct proto tcp_prot;
+          extern struct proto udp_prot;
+          extern struct proto tcpv6_prot;
+          extern struct proto udpv6_prot;
+
+          static int (*orig_tcp_v4_connect)(struct sock *sk, struct sockaddr *uaddr,
+          				  int addr_len);
+          static int (*orig_ip4_dgram_connect)(struct sock *sk, struct sockaddr *uaddr,
+          				     int addr_len);
+          static int (*orig_tcp_v6_connect)(struct sock *sk, struct sockaddr *uaddr,
+          				  int addr_len);
+          static int (*orig_ip6_dgram_connect)(struct sock *sk, struct sockaddr *uaddr,
+          				     int addr_len);
+
+          /* ------------------------------------------------------------------ */
+          /* 配置                                                                */
+          /* ------------------------------------------------------------------ */
+
+          static int sph_enabled = 1;
+          static unsigned short sph_ports[SPH_MAX_PORTS] = SPH_DEFAULT_PORTS;
+          static int sph_port_count = 4;
+
+          static atomic64_t sph_hit_connect = ATOMIC64_INIT(0);
+
+          static bool sph_port_is_protected(unsigned short port)
+          {
+          	int i;
+
+          	for (i = 0; i < sph_port_count; i++) {
+          		if (sph_ports[i] == port)
+          			return true;
+          	}
+
+          	return false;
+          }
+
+          static unsigned short sph_sockaddr_port(const struct sockaddr *sa)
+          {
+          	if (!sa)
+          		return 0;
+
+          	if (sa->sa_family == AF_INET)
+          		return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+          	if (sa->sa_family == AF_INET6)
+          		return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+
+          	return 0;
+          }
+
+          static bool sph_selinux_enforcing(void)
+          {
+          #ifdef CONFIG_SECURITY_SELINUX
+          	return selinux_enforcing != 0;
+          #else
+          	return true;
+          #endif
+          }
+
+          /*
+           * true = 不受干扰。
+           * 白名单：内核线程 / root / system / shell / KSU 授权 uid / PID 1 / permissive
+           * 安卓第三方 App 必然是 enforcing，系统服务常为 permissive，故可区分。
+           */
+          static bool sph_proc_is_exempt(void)
+          {
+          	struct task_struct *task = current;
+          	kuid_t uid = current_uid();
+
+          	if (!sph_enabled)
+          		return true;
+
+          	if (task->flags & PF_KTHREAD)
+          		return true;
+
+          	if (uid.val == 0 || uid.val == 1000 || uid.val == 2000)
+          		return true;
+
+          	if (ksu_is_allow_uid_for_current(uid.val))
+          		return true;
+
+          	if (task->tgid == 1)
+          		return true;
+
+          	if (!sph_selinux_enforcing())
+          		return true;
+
+          	return false;
+          }
+
+          /* 把端口换掉，地址本身用内核里已有的那份 */
+          static void sph_rewrite_port(struct sockaddr *uaddr, unsigned short new_port)
+          {
+          	if (uaddr->sa_family == AF_INET)
+          		((struct sockaddr_in *)uaddr)->sin_port = htons(new_port);
+          	else if (uaddr->sa_family == AF_INET6)
+          		((struct sockaddr_in6 *)uaddr)->sin6_port = htons(new_port);
+          }
+
+          /*
+           * 四个协议实现共用同一套逻辑：判断是否需要重定向。
+           * 这里只改端口，地址结构本身是内核侧副本，可以安全就地改
+           * （tcp_v4_connect 等函数在返回前不会再读用户态那份）。
+           */
+          static bool sph_should_redirect(struct sockaddr *uaddr)
+          {
+          	if (sph_proc_is_exempt())
+          		return false;
+
+          	if (!sph_port_is_protected(sph_sockaddr_port(uaddr)))
+          		return false;
+
+          	atomic64_inc(&sph_hit_connect);
+          	sph_rewrite_port(uaddr, SPH_SINK_PORT);
+          	return true;
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* hook 实现                                                           */
+          /* ------------------------------------------------------------------ */
+
+          static int sph_tcp_v4_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+          {
+          	sph_should_redirect(uaddr);
+          	return orig_tcp_v4_connect(sk, uaddr, addr_len);
+          }
+
+          static int sph_ip4_dgram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+          {
+          	sph_should_redirect(uaddr);
+          	return orig_ip4_dgram_connect(sk, uaddr, addr_len);
+          }
+
+          static int sph_tcp_v6_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+          {
+          	sph_should_redirect(uaddr);
+          	return orig_tcp_v6_connect(sk, uaddr, addr_len);
+          }
+
+          static int sph_ip6_dgram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
+          {
+          	sph_should_redirect(uaddr);
+          	return orig_ip6_dgram_connect(sk, uaddr, addr_len);
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* /proc/scene_hider                                                   */
+          /* ------------------------------------------------------------------ */
+
+          static int sph_show(struct seq_file *m, void *v)
+          {
+          	int i;
+
+          	seq_printf(m, "abi: %d\n", SPH_ABI_VERSION);
+          	seq_printf(m, "enabled: %d\n", sph_enabled);
+          	seq_printf(m, "sink_port: %d\n", SPH_SINK_PORT);
+          	seq_printf(m, "port_count: %d\n", sph_port_count);
+          	seq_printf(m, "ports: ");
+          	for (i = 0; i < sph_port_count; i++)
+          		seq_printf(m, "%u%s", sph_ports[i],
+          			   (i + 1 < sph_port_count) ? "," : "");
+          	seq_printf(m, "\n");
+          	seq_printf(m, "hit_connect: %lld\n",
+          		   (long long)atomic64_read(&sph_hit_connect));
+          	return 0;
+          }
+
+          static int sph_proc_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, sph_show, NULL);
+          }
+
+          static ssize_t sph_proc_write(struct file *file, const char __user *ubuf,
+          			      size_t count, loff_t *ppos)
+          {
+          	char *buf, *cmd, *arg;
+
+          	if (count == 0 || count >= 512)
+          		return -EINVAL;
+
+          	buf = kzalloc(512, GFP_KERNEL);
+          	if (!buf)
+          		return -ENOMEM;
+
+          	if (copy_from_user(buf, ubuf, count)) {
+          		kfree(buf);
+          		return -EFAULT;
+          	}
+
+          	while (count > 0 && (buf[count - 1] == '\n' || buf[count - 1] == '\r'))
+          		buf[--count] = '\0';
+
+          	cmd = strim(buf);
+          	arg = strchr(cmd, ' ');
+          	if (arg)
+          		*arg++ = '\0';
+
+          	if (!strcmp(cmd, "enable")) {
+          		sph_enabled = 1;
+          	} else if (!strcmp(cmd, "disable")) {
+          		sph_enabled = 0;
+          	} else if (!strcmp(cmd, "reset")) {
+          		sph_enabled = 1;
+          		sph_port_count = 4;
+          		sph_ports[0] = 8765;
+          		sph_ports[1] = 8788;
+          		sph_ports[2] = 14731;
+          		sph_ports[3] = 14754;
+          	} else if (!strcmp(cmd, "ports") && arg) {
+          		int n = 0;
+          		char *tok;
+
+          		while ((tok = strsep(&arg, ",")) && n < SPH_MAX_PORTS) {
+          			unsigned short p;
+
+          			if (!*tok)
+          				continue;
+          			if (kstrtou16(tok, 10, &p))
+          				continue;
+          			if (!p)
+          				continue;
+          			sph_ports[n++] = p;
+          		}
+          		if (n > 0)
+          			sph_port_count = n;
+          	} else {
+          		kfree(buf);
+          		return -EINVAL;
+          	}
+
+          	kfree(buf);
+          	*ppos += count;
+          	return count;
+          }
+
+          static const struct file_operations sph_proc_fops = {
+          	.owner = THIS_MODULE,
+          	.open = sph_proc_open,
+          	.read = seq_read,
+          	.llseek = seq_lseek,
+          	.release = single_release,
+          	.write = sph_proc_write,
+          };
+
+          static struct proc_dir_entry *sph_entry;
+
+          /* ------------------------------------------------------------------ */
+          /* 初始化 / 卸载                                                       */
+          /* ------------------------------------------------------------------ */
+
+          int __init ksu_scene_port_hider_init(int *hooked)
+          {
+          	int n = 0;
+
+          	orig_tcp_v4_connect = (void *)tcp_prot.connect;
+          	orig_ip4_dgram_connect = (void *)udp_prot.connect;
+          	orig_tcp_v6_connect = (void *)tcpv6_prot.connect;
+          	orig_ip6_dgram_connect = (void *)udpv6_prot.connect;
+
+          	if (!orig_tcp_v4_connect || !orig_ip4_dgram_connect) {
+          		pr_err("scene_hider: tcp_prot/udp_prot 原 connect 为空\n");
+          		return -ENODEV;
+          	}
+
+          	sph_entry = proc_create("scene_hider", 0600, NULL, &sph_proc_fops);
+          	if (!sph_entry)
+          		return -ENOMEM;
+
+          	WRITE_ONCE(tcp_prot.connect, sph_tcp_v4_connect);
+          	WRITE_ONCE(udp_prot.connect, sph_ip4_dgram_connect);
+          	WRITE_ONCE(tcpv6_prot.connect, sph_tcp_v6_connect);
+          	WRITE_ONCE(udpv6_prot.connect, sph_ip6_dgram_connect);
+          	n = 4;
+
+          	if (hooked)
+          		*hooked = n;
+
+          	pr_info("scene_hider: ready, %d hooks, ports=%d sink=%d\n",
+          		n, sph_port_count, SPH_SINK_PORT);
+          	return 0;
+          }
+
+          void __exit ksu_scene_port_hider_exit(void)
+          {
+          	WRITE_ONCE(tcp_prot.connect, orig_tcp_v4_connect);
+          	WRITE_ONCE(udp_prot.connect, orig_ip4_dgram_connect);
+          	WRITE_ONCE(tcpv6_prot.connect, orig_tcp_v6_connect);
+          	WRITE_ONCE(udpv6_prot.connect, orig_ip6_dgram_connect);
+
+          	if (sph_entry) {
+          		proc_remove(sph_entry);
+          		sph_entry = NULL;
+          	}
+
+          	pr_info("scene_hider: unloaded\n");
+          }
+          PHSRCCFILE
+
+          cat > $PH/Makefile <<'PHSRCMKFILE'
+          ccflags-y += -I$(srctree)/drivers/kernelsu
+          ccflags-y += -I$(src)/../..
+          ccflags-y += -Wno-strict-prototypes -Wno-implicit-function-declaration
+          ccflags-y += -Wno-missing-prototypes -Wno-declaration-after-statement
+          obj-$(CONFIG_KSU) += port_hider.o
+          PHSRCMKFILE
+
+
+          K="KernelSU/kernel/Kbuild"
+          if grep -q 'port_hider/port_hider.o' "$K"; then
+            echo "[=] Kbuild 已登记"
+          else
+            echo 'kernelsu-objs += port_hider/port_hider.o' >> "$K"
+            echo "[+] Kbuild 已追加 port_hider"
+          fi
+          tail -4 "$K"
+
+          CI="KernelSU/kernel/core/init.c"
+          if grep -q 'ksu_scene_port_hider_init' "$CI"; then
+            echo "[=] init.c 已接线"
+          else
+
+          cat > /tmp/ph_wire_init.py <<'PHWIREINIT'
+          import sys, io
+          p = sys.argv[1]
+          s = io.open(p, encoding='utf-8').read()
+
+          anchor = "    ksu_selinux_hide_init();\n"
+          n = s.count(anchor)
+          if n != 1:
+              sys.stderr.write("anchor count=%d, abort\n" % n)
+              sys.exit(1)
+
+          ins = anchor + ("\n    /* Scene Port Hider: 让普通 App 探测不到 Scene 端口 */\n"
+                          "    ksu_scene_port_hider_init(NULL);\n")
+          s = s.replace(anchor, ins)
+
+          inc = '#include "port_hider/port_hider.h"'
+          if inc not in s:
+              lines = s.split('\n')
+              last = max(i for i, l in enumerate(lines) if l.startswith('#include '))
+              lines.insert(last + 1, '\n' + inc)
+              s = '\n'.join(lines)
+
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print("[+] init.c patched")
+          PHWIREINIT
+
+            python3 /tmp/ph_wire_init.py "$CI"
+          fi
+
+          echo "--- init.c 接线结果 ---"
+          grep -n 'scene_port_hider\|port_hider.h' "$CI"
+
+          echo ""
+          echo "--- hook 目标确认(应各为 1) ---"
+          printf "tcp_prot   : "; grep -cE '^struct proto tcp_prot = ' net/ipv4/tcp_ipv4.c || true
+          printf "udp_prot   : "; grep -cE '^struct proto udp_prot = ' net/ipv4/udp.c || true
+          printf "tcpv6_prot : "; grep -cE '^struct proto tcpv6_prot = ' net/ipv6/tcp_ipv6.c || true
+          printf "udpv6_prot : "; grep -cE '^struct proto udpv6_prot = ' net/ipv6/udp.c || true
+
+          echo "===== 内核补丁完成 ====="
 
       - name: Extra Kernel Options
         run: |
@@ -608,6 +1073,723 @@ jobs:
       #   1. -k 传的是 kptools 自己，不是 kpimg
       #   2. 用的是 KernelSU-Next 的 kpimg（config=linux），
       #      Android 内核需要 config=android 的版本（SukiSU 官方维护）
+      - name: Pack Scene Port Hider KernelSU module
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE
+
+          OUT="$GITHUB_WORKSPACE/sph-module"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          echo "===== 打包 Scene Port Hider KernelSU 模块 ====="
+
+          cat > $OUT/module.prop <<'PHMODPROP'
+          id=scene_port_hider
+          name=Scene 端口隐藏
+          version=v1.0
+          versionCode=1
+          author=
+          description=让普通 App 探测不到 Scene 的本地控制端口。对黑名单进程把 connect() 的目标端口改写成空端口，使其行为与探测一个真正没开的端口完全一致。配置见 config.conf，点"操作"可查看状态。
+          PHMODPROP
+
+          cat > $OUT/config.conf <<'PHMODCONF'
+          # Scene Port Hider 配置
+          # 改完执行: sh /data/adb/modules/scene_port_hider/port_hider.sh --apply
+          # 或者重启设备。
+
+          # 1 = 启用，0 = 关闭
+          ENABLED=1
+
+          # 要保护的端口，逗号分隔
+          # 实测本机 Scene 开的是 8765(IPv4) 和 8788(IPv6)，另外两个先留着
+          PORTS="8765,8788,14731,14754"
+          PHMODCONF
+
+          cat > $OUT/post-fs-data.sh <<'PHMODPFSD'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          sh "$MODDIR/port_hider.sh" --apply
+          PHMODPFSD
+
+          cat > $OUT/action.sh <<'PHMODACTN'
+          #!/system/bin/sh
+          # 在 KernelSU Manager 里点"操作"时执行：显示当前状态
+          MODDIR=${0%/*}
+          sh "$MODDIR/port_hider.sh" --status
+          PHMODACTN
+
+          cat > $OUT/port_hider.sh <<'PHMODMAIN'
+          #!/system/bin/sh
+          # Scene Port Hider —— KernelSU 模块
+          #
+          # 这个模块本身不"做事"：真正的重定向发生在内核里（port_hider.c）。
+          # 它的职责只有三件事：
+          #   1. 开机把配置写进 /proc/scene_hider
+          #   2. 提供一个命令行方便你随时开关
+          #   3. 在 KernelSU Manager 里点击"操作"能跑一次状态检查
+
+          MODDIR=${0%/*}
+          CONF="$MODDIR/config.conf"
+
+          log() {
+              echo "[$(date '+%H:%M:%S')] $*"
+          }
+
+          # 等待内核节点就绪。KSU 的 post-fs-data 早于 /proc 节点创建也说不定，
+          # 所以最多等 5 秒。
+          wait_node() {
+              local i=0
+              while [ $i -lt 50 ]; do
+                  [ -e /proc/scene_hider ] && return 0
+                  sleep 0.1
+                  i=$((i + 1))
+              done
+              return 1
+          }
+
+          read_conf() {
+              ENABLED=1
+              PORTS="8765,8788,14731,14754"
+              if [ -f "$CONF" ]; then
+                  # shellcheck disable=SC1090
+                  . "$CONF"
+              fi
+          }
+
+          apply_config() {
+              read_conf
+
+              if ! wait_node; then
+                  log "内核节点 /proc/scene_hider 不存在"
+                  log "可能原因：内核未编入 port_hider，或 KernelSU 初始化失败"
+                  return 1
+              fi
+
+              if [ "${ENABLED:-1}" = "1" ]; then
+                  echo "enable" > /proc/scene_hider
+              else
+                  echo "disable" > /proc/scene_hider
+              fi
+
+              [ -n "${PORTS:-}" ] && echo "ports $PORTS" > /proc/scene_hider
+
+              log "已应用配置 ENABLED=${ENABLED:-1} PORTS=${PORTS:-默认}"
+              return 0
+          }
+
+          case "$1" in
+              --apply)
+                  apply_config
+                  ;;
+              --status)
+                  if [ -e /proc/scene_hider ]; then
+                      cat /proc/scene_hider
+                  else
+                      echo "内核节点不存在"
+                      exit 1
+                  fi
+                  ;;
+              *)
+                  apply_config
+                  ;;
+          esac
+          PHMODMAIN
+
+          cat > $OUT/install.sh <<'PHMODINST'
+          #!/system/bin/sh
+          # 在手机上以 root 运行，安装/更新本模块
+          #
+          # 用法：
+          #   1. 把整个 scene_port_hider 目录推到手机，比如 /sdcard/scene_port_hider
+          #   2. su -c "sh /sdcard/scene_port_hider/install.sh"
+
+          set -e
+
+          SRC=$(cd "$(dirname "$0")" && pwd)
+          DST=/data/adb/modules/scene_port_hider
+
+          if [ "$(id -u)" != "0" ]; then
+              echo "需要 root：su -c \"sh $0\"" >&2
+              exit 1
+          fi
+
+          if [ ! -d /data/adb/modules ]; then
+              echo "/data/adb/modules 不存在，KernelSU 没装好？" >&2
+              exit 1
+          fi
+
+          # 先检查内核有没有编进 port_hider，免得装了个空壳
+          if [ ! -e /proc/scene_hider ]; then
+              echo "警告：/proc/scene_hider 不存在" >&2
+              echo "      说明当前内核没带 Scene Port Hider，模块装了也没用。" >&2
+              echo "      继续安装，但功能不会生效。" >&2
+          fi
+
+          mkdir -p "$DST"
+
+          cp -f "$SRC/module.prop"   "$DST/module.prop"
+          cp -f "$SRC/post-fs-data.sh" "$DST/post-fs-data.sh"
+          cp -f "$SRC/action.sh"     "$DST/action.sh"
+          cp -f "$SRC/port_hider.sh" "$DST/port_hider.sh"
+
+          # 不覆盖用户改过的配置
+          if [ ! -f "$DST/config.conf" ]; then
+              cp -f "$SRC/config.conf" "$DST/config.conf"
+              # webroot：KernelSU WebUI 页面入口
+              rm -rf "$DST/webroot"
+              cp -a "$SRC/webroot" "$DST/webroot" 2>/dev/null || true
+              echo "已写入默认 config.conf"
+          else
+              echo "保留现有 config.conf（未覆盖）"
+          fi
+
+          chmod 755 "$DST" "$DST/post-fs-data.sh" "$DST/action.sh" "$DST/port_hider.sh"
+          chmod 644 "$DST/module.prop" "$DST/config.conf"
+
+          echo "已安装到 $DST"
+
+          if [ -e /proc/scene_hider ]; then
+              sh "$DST/port_hider.sh" --apply
+              echo ""
+              echo "当前状态："
+              cat /proc/scene_hider
+          fi
+          PHMODINST
+
+
+          
+          mkdir -p "$OUT/webroot"
+          cat > "$OUT/webroot/index.html" <<'PHWEBHTML'
+          <!DOCTYPE html>
+          <html lang="zh-CN">
+          <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+          <title>Scene 端口隐藏</title>
+          <style>
+            :root {
+              --bg: #f6f7f9;
+              --card: #ffffff;
+              --text: #1b1c1f;
+              --text-dim: #6b7075;
+              --line: #e3e5e9;
+              --accent: #3a6ff2;
+              --ok: #16a34a;
+              --warn: #d97706;
+              --bad: #dc2626;
+              --radius: 14px;
+            }
+            @media (prefers-color-scheme: dark) {
+              :root {
+                --bg: #111214;
+                --card: #1b1d21;
+                --text: #eceef1;
+                --text-dim: #9aa0a6;
+                --line: #2b2e33;
+                --accent: #6a97ff;
+                --ok: #4ade80;
+                --warn: #fbbf24;
+                --bad: #f87171;
+              }
+            }
+            * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+            html, body { margin: 0; padding: 0; }
+            body {
+              background: var(--bg);
+              color: var(--text);
+              font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", Roboto, sans-serif;
+              font-size: 15px;
+              line-height: 1.55;
+              padding: 14px 14px calc(24px + env(safe-area-inset-bottom));
+            }
+            h1 { font-size: 19px; margin: 2px 0 2px; font-weight: 650; }
+            .sub { color: var(--text-dim); font-size: 12.5px; margin-bottom: 14px; }
+
+            .card {
+              background: var(--card);
+              border: 1px solid var(--line);
+              border-radius: var(--radius);
+              padding: 14px;
+              margin-bottom: 12px;
+            }
+            .card h2 {
+              font-size: 13px;
+              font-weight: 600;
+              color: var(--text-dim);
+              margin: 0 0 10px;
+              letter-spacing: .04em;
+              text-transform: uppercase;
+            }
+
+            .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+            .row + .row { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+            .k { color: var(--text-dim); font-size: 13.5px; }
+            .v { font-variant-numeric: tabular-nums; font-weight: 550; }
+
+            .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+            .dot.ok { background: var(--ok); }
+            .dot.bad { background: var(--bad); }
+            .dot.warn { background: var(--warn); }
+
+            button {
+              font: inherit;
+              border: 1px solid var(--line);
+              background: var(--card);
+              color: var(--text);
+              border-radius: 10px;
+              padding: 9px 14px;
+              cursor: pointer;
+              transition: opacity .12s;
+            }
+            button:active { opacity: .6; }
+            button:disabled { opacity: .45; cursor: default; }
+            button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+            button.small { padding: 6px 11px; font-size: 13px; border-radius: 8px; }
+            .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+            input[type=text] {
+              font: inherit;
+              width: 100%;
+              padding: 9px 11px;
+              border-radius: 10px;
+              border: 1px solid var(--line);
+              background: var(--bg);
+              color: var(--text);
+              -webkit-appearance: none;
+            }
+            input[type=text]:focus { outline: none; border-color: var(--accent); }
+            .hint { font-size: 12px; color: var(--text-dim); margin-top: 7px; }
+
+            /* 开关 */
+            .sw { position: relative; width: 50px; height: 29px; flex: none; }
+            .sw input { opacity: 0; width: 0; height: 0; position: absolute; }
+            .sw span {
+              position: absolute; inset: 0;
+              background: var(--line);
+              border-radius: 29px;
+              transition: background .18s;
+              cursor: pointer;
+            }
+            .sw span::before {
+              content: "";
+              position: absolute;
+              width: 23px; height: 23px;
+              left: 3px; top: 3px;
+              background: #fff;
+              border-radius: 50%;
+              transition: transform .18s;
+              box-shadow: 0 1px 3px rgba(0,0,0,.28);
+            }
+            .sw input:checked + span { background: var(--ok); }
+            .sw input:checked + span::before { transform: translateX(21px); }
+            .sw input:disabled + span { opacity: .45; cursor: default; }
+
+            pre {
+              margin: 0;
+              padding: 11px;
+              background: var(--bg);
+              border: 1px solid var(--line);
+              border-radius: 10px;
+              font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+              font-size: 12px;
+              line-height: 1.5;
+              white-space: pre-wrap;
+              word-break: break-all;
+              color: var(--text);
+              max-height: 260px;
+              overflow: auto;
+            }
+
+            .banner {
+              border-radius: var(--radius);
+              padding: 12px 14px;
+              margin-bottom: 12px;
+              font-size: 13.5px;
+              display: none;
+            }
+            .banner.show { display: block; }
+            .banner.err { background: rgba(220,38,38,.1); color: var(--bad); border: 1px solid rgba(220,38,38,.28); }
+            .banner.warn { background: rgba(217,119,6,.1); color: var(--warn); border: 1px solid rgba(217,119,6,.28); }
+
+            .toast {
+              position: fixed;
+              left: 50%;
+              bottom: calc(28px + env(safe-area-inset-bottom));
+              transform: translateX(-50%) translateY(18px);
+              background: rgba(30,32,36,.94);
+              color: #fff;
+              padding: 9px 18px;
+              border-radius: 20px;
+              font-size: 13.5px;
+              opacity: 0;
+              pointer-events: none;
+              transition: opacity .2s, transform .2s;
+              max-width: 86vw;
+              text-align: center;
+              z-index: 99;
+            }
+            .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+          </style>
+          </head>
+          <body>
+
+          <h1>Scene 端口隐藏</h1>
+          <div class="sub">让普通 App 探测不到 Scene 的本地控制端口</div>
+
+          <div id="banner" class="banner"></div>
+
+          <div class="card">
+            <h2>状态</h2>
+            <div class="row">
+              <div class="k">内核节点</div>
+              <div class="v" id="nodeState"><span class="dot bad"></span>检测中…</div>
+            </div>
+            <div class="row">
+              <div class="k">重定向</div>
+              <div class="v" id="enabledState">—</div>
+            </div>
+            <div class="row">
+              <div class="k">已拦截连接</div>
+              <div class="v" id="hitState">—</div>
+            </div>
+            <div class="row">
+              <div class="k">黑洞端口</div>
+              <div class="v" id="sinkState">—</div>
+            </div>
+            <div class="btns">
+              <button class="small" id="btnRefresh">刷新</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <div>
+                <div style="font-weight:600">启用重定向</div>
+                <div class="k" style="font-size:12.5px">关闭后端口恢复可探测</div>
+              </div>
+              <label class="sw">
+                <input type="checkbox" id="toggleEnable" disabled />
+                <span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>要隐藏的端口</h2>
+            <input type="text" id="portsInput" placeholder="8765,8788,14731,14754" autocapitalize="off" autocorrect="off" spellcheck="false" />
+            <div class="hint">英文逗号分隔，1–65535，最多 16 个。默认 8765 与 8788。</div>
+            <div class="btns">
+              <button class="primary" id="btnSave">保存并应用</button>
+              <button id="btnDefault">恢复默认</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>内核节点原始输出</h2>
+            <pre id="raw">—</pre>
+          </div>
+
+          <div class="toast" id="toast"></div>
+
+          <script>
+          (function () {
+            "use strict";
+
+            var MODDIR = null;
+            var MAX_PORTS = 16;
+
+            var $ = function (id) { return document.getElementById(id); };
+
+            function hasKsu() {
+              return typeof window.ksu !== "undefined" && window.ksu !== null;
+            }
+
+            /* ---------------- 提示 ---------------- */
+
+            var toastTimer = null;
+            function toast(msg) {
+              var el = $("toast");
+              el.textContent = msg;
+              el.classList.add("show");
+              if (toastTimer) clearTimeout(toastTimer);
+              toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2200);
+            }
+
+            function banner(msg, kind) {
+              var el = $("banner");
+              if (!msg) { el.className = "banner"; el.textContent = ""; return; }
+              el.className = "banner show " + (kind === "warn" ? "warn" : "err");
+              el.textContent = msg;
+            }
+
+            /* ---------------- 命令执行 ---------------- */
+            // 模块管理器提供三种桥接调用方式，从新到旧依次尝试。
+            function exec(cmd) {
+              return new Promise(function (resolve) {
+                if (!hasKsu()) { resolve({ errno: -1, stdout: "", stderr: "no ksu bridge" }); return; }
+                var done = false;
+                var finish = function (errno, stdout, stderr) {
+                  if (done) return;
+                  done = true;
+                  resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
+                };
+                try {
+                  // 1) 新式 Promise 接口
+                  var r = window.ksu.exec(cmd, { cwd: MODDIR || "/" });
+                  if (r && typeof r.then === "function") {
+                    r.then(function (res) { finish(res.errno, res.stdout, res.stderr); })
+                     .catch(function (e) { finish(-1, "", String(e)); });
+                    setTimeout(function () { finish(-1, "", "exec timeout"); }, 15000);
+                    return;
+                  }
+                  // 2) 回调接口
+                  if (r === undefined && window.ksu.exec.length >= 3) {
+                    window.__sphCb = function (errno, stdout, stderr) { finish(errno, stdout, stderr); };
+                    window.ksu.exec(cmd, JSON.stringify({ cwd: MODDIR || "/" }), "__sphCb");
+                    setTimeout(function () { finish(-1, "", "exec timeout"); }, 15000);
+                    return;
+                  }
+                  // 3) 同步字符串接口
+                  finish(0, String(r == null ? "" : r), "");
+                } catch (e) {
+                  finish(-1, "", String(e));
+                }
+              });
+            }
+
+            /* ---------------- Shell 转义 ---------------- */
+            function shq(s) {
+              return "'" + String(s).replace(/'/g, "'\\''") + "'";
+            }
+
+            /* ---------------- 解析 /proc 输出 ---------------- */
+            function parseProc(text) {
+              var out = { enabled: null, ports: [], sink: null, hits: null };
+              var lines = String(text || "").split("\n");
+              for (var i = 0; i < lines.length; i++) {
+                var line = lines[i].trim();
+                var m = line.match(/^([a-z_]+)\s*[:=]\s*(.*)$/);
+                if (!m) continue;
+                var k = m[1], v = m[2].trim();
+                if (k === "enabled") out.enabled = (v === "1" || v === "y" || v === "on" || v === "true");
+                else if (k === "sink_port") out.sink = parseInt(v, 10);
+                else if (k === "ports" || k === "port") {
+                  out.ports = v.split(/[,\s]+/).map(function (x) { return parseInt(x, 10); })
+                               .filter(function (x) { return x > 0 && x < 65536; });
+                } else if (k === "hit_connect" || k === "hits") out.hits = parseInt(v, 10);
+              }
+              return out;
+            }
+
+            /* ---------------- 端口校验 ---------------- */
+            function parsePorts(raw) {
+              var parts = String(raw || "").split(/[,\s]+/);
+              var seen = {}, res = [];
+              for (var i = 0; i < parts.length; i++) {
+                var p = parts[i].trim();
+                if (!p) continue;
+                if (!/^\d+$/.test(p)) return { err: "端口必须是数字：" + p };
+                var n = parseInt(p, 10);
+                if (n < 1 || n > 65535) return { err: "端口超出范围：" + p };
+                if (!seen[n]) { seen[n] = 1; res.push(n); }
+              }
+              if (!res.length) return { err: "至少需要一个端口" };
+              if (res.length > MAX_PORTS) return { err: "最多 " + MAX_PORTS + " 个端口，当前 " + res.length + " 个" };
+              return { ports: res };
+            }
+
+            /* ---------------- 界面刷新 ---------------- */
+            var busy = false;
+
+            function setBusy(v) {
+              busy = v;
+              var ids = ["btnRefresh", "btnSave", "btnDefault"];
+              for (var i = 0; i < ids.length; i++) $(ids[i]).disabled = v;
+              $("toggleEnable").disabled = v || !$("toggleEnable").dataset.ready;
+            }
+
+            function renderState(nodeOk, info, raw) {
+              var nodeEl = $("nodeState");
+              if (!nodeOk) {
+                nodeEl.innerHTML = '<span class="dot bad"></span>不存在';
+                $("enabledState").textContent = "—";
+                $("hitState").textContent = "—";
+                $("sinkState").textContent = "—";
+                $("toggleEnable").dataset.ready = "";
+                $("toggleEnable").disabled = true;
+                $("portsInput").disabled = true;
+                $("btnSave").disabled = true;
+                $("btnDefault").disabled = true;
+                banner("内核节点 /proc/scene_hider 不存在。请确认刷入的内核带 port_hider 补丁，并且 KernelSU 已正常初始化。", "err");
+              } else {
+                banner("");
+                nodeEl.innerHTML = '<span class="dot ok"></span>正常';
+                $("toggleEnable").dataset.ready = "1";
+                $("toggleEnable").disabled = busy;
+                $("portsInput").disabled = false;
+
+                var on = info.enabled;
+                $("enabledState").innerHTML = on === true
+                  ? '<span class="dot ok"></span>已启用'
+                  : (on === false ? '<span class="dot warn"></span>已关闭' : "未知");
+                $("toggleEnable").checked = on === true;
+
+                $("hitState").textContent = (info.hits == null ? "未知" : info.hits.toLocaleString());
+                $("sinkState").textContent = info.sink == null ? "未知" : String(info.sink);
+
+                if (document.activeElement !== $("portsInput")) {
+                  $("portsInput").value = info.ports.length ? info.ports.join(",") : "";
+                }
+              }
+              $("raw").textContent = raw ? raw.replace(/\s+$/, "") : "—";
+            }
+
+            function refresh() {
+              if (busy) return Promise.resolve();
+              setBusy(true);
+              var script =
+                "if [ -e /proc/scene_hider ]; then echo '@@NODE@@ yes'; cat /proc/scene_hider; " +
+                "else echo '@@NODE@@ no'; fi; " +
+                "echo '@@UNAME@@ '$(uname -r)";
+              return exec(script).then(function (res) {
+                var text = res.stdout || "";
+                var nodeOk = /@@NODE@@\s*yes/.test(text);
+                var body = text.split("@@NODE@@")[1] || "";
+                body = body.replace(/^\s*(yes|no)\s*\n?/, "");
+                body = body.split("@@UNAME@@")[0];
+                var info = parseProc(body);
+                renderState(nodeOk, info, nodeOk ? body : "");
+                setBusy(false);
+              }).catch(function (e) {
+                renderState(false, {}, "");
+                banner("执行失败：" + e, "err");
+                setBusy(false);
+              });
+            }
+
+            /* ---------------- 写入配置 ---------------- */
+            function writeConfig(enable, ports) {
+              var cmds = [];
+              if (ports && ports.length) {
+                cmds.push("echo " + shq("ports " + ports.join(",")) + " > /proc/scene_hider");
+              }
+              if (typeof enable === "boolean") {
+                cmds.push("echo " + shq(enable ? "enable" : "disable") + " > /proc/scene_hider");
+              }
+              cmds.push("cat /proc/scene_hider");
+              return exec(cmds.join("; ")).then(function (res) {
+                if (res.errno !== 0) throw new Error(res.stderr || ("退出码 " + res.errno));
+                // 顺手把配置持久化，重启后 post-fs-data 会重新应用
+                if (MODDIR) {
+                  var lines = [];
+                  if (typeof enable === "boolean") lines.push("ENABLED=" + (enable ? "1" : "0"));
+                  if (ports && ports.length) lines.push('PORTS="' + ports.join(",") + '"');
+                  if (lines.length) {
+                    var confPath = MODDIR + "/config.conf";
+                    var writeCmd = "printf " + shq(lines.join("\n") + "\n") + " > " + shq(confPath);
+                    exec(writeCmd);
+                  }
+                }
+                return res;
+              });
+            }
+
+            /* ---------------- 事件绑定 ---------------- */
+            function bind() {
+              $("btnRefresh").addEventListener("click", function () {
+                refresh().then(function () { toast("已刷新"); });
+              });
+
+              $("toggleEnable").addEventListener("change", function (ev) {
+                if (busy) return;
+                var on = ev.target.checked;
+                setBusy(true);
+                writeConfig(on, null).then(function () {
+                  toast(on ? "已启用" : "已关闭");
+                }).catch(function (e) {
+                  toast("操作失败：" + e.message);
+                }).then(function () {
+                  setBusy(false);
+                  refresh();
+                });
+              });
+
+              $("btnSave").addEventListener("click", function () {
+                if (busy) return;
+                var parsed = parsePorts($("portsInput").value);
+                if (parsed.err) { toast(parsed.err); return; }
+                setBusy(true);
+                writeConfig(true, parsed.ports).then(function () {
+                  toast("已保存：" + parsed.ports.join(","));
+                }).catch(function (e) {
+                  toast("保存失败：" + e.message);
+                }).then(function () {
+                  setBusy(false);
+                  refresh();
+                });
+              });
+
+              $("btnDefault").addEventListener("click", function () {
+                if (busy) return;
+                var def = [8765, 8788];
+                $("portsInput").value = def.join(",");
+                setBusy(true);
+                writeConfig(true, def).then(function () {
+                  toast("已恢复默认端口");
+                }).catch(function (e) {
+                  toast("操作失败：" + e.message);
+                }).then(function () {
+                  setBusy(false);
+                  refresh();
+                });
+              });
+            }
+
+            /* ---------------- 启动 ---------------- */
+            function boot() {
+              bind();
+              if (!hasKsu()) {
+                renderState(false, {}, "");
+                banner("当前环境没有模块桥接接口。请从模块管理器中打开本页面。", "err");
+                return;
+              }
+              // 取模块目录（用于持久化 config.conf）
+              var guess = "/data/adb/modules/scene_port_hider";
+              exec("for d in /data/adb/modules/scene_port_hider /data/adb/modules_update/scene_port_hider; " +
+                   "do [ -d \"$d\" ] && echo \"$d\" && break; done")
+                .then(function (res) {
+                  var p = (res.stdout || "").trim().split("\n")[0];
+                  if (p) MODDIR = p;
+                  return refresh();
+                });
+            }
+
+            if (document.readyState === "loading") {
+              document.addEventListener("DOMContentLoaded", boot);
+            } else {
+              boot();
+            }
+          })();
+          </script>
+          </body>
+          </html>
+          PHWEBHTML
+          echo "[+] webroot/index.html $(wc -c < "$OUT/webroot/index.html") 字节"
+
+          chmod 755 "$OUT/post-fs-data.sh" "$OUT/action.sh" "$OUT/port_hider.sh" "$OUT/install.sh"
+          chmod 644 "$OUT/module.prop" "$OUT/config.conf"
+
+          echo "--- 模块文件 ---"
+          ls -la "$OUT"
+
+          if command -v zip >/dev/null 2>&1; then
+            ( cd "$OUT" && zip -qr "$GITHUB_WORKSPACE/scene_port_hider-module.zip" . )
+            echo "[+] scene_port_hider-module.zip 已生成"
+          fi
+          echo "===== 模块打包完成 ====="
+
       - name: Inject KPM
         shell: bash
         run: |
@@ -694,3 +1876,11 @@ jobs:
 
       - name: Upload Artifacts
         uses: ./.github/workflows/upload-files
+
+      - name: Upload Scene Port Hider module
+        uses: actions/upload-artifact@v7
+        with:
+          name: ScenePortHider-KernelSU-module
+          path: scene_port_hider-module.zip
+          archive: false
+          if-no-files-found: error
