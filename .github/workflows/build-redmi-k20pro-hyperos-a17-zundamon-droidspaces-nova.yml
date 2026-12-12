@@ -898,7 +898,6 @@ jobs:
           echo "===== 完成 ====="
 
 
-
       - name: Extra Kernel Options
         run: |
           cd $GITHUB_WORKSPACE/device_kernel
@@ -1195,8 +1194,6 @@ jobs:
           exit 0
 
 
-
-
       # ===== 自定义 KPM 注入（SukiSU 官方 KernelPatch, android 版 kpimg）=====
       # 上游 build-process 的 KPATCH_NEXT 路径有两个问题：
       #   1. -k 传的是 kptools 自己，不是 kpimg
@@ -1238,6 +1235,8 @@ jobs:
 
           cat > $OUT/post-fs-data.sh <<'PHMODPFSD'
           #!/system/bin/sh
+          # 开机应用 Scene Port Hider 配置。
+          # 退出码：0 = 已生效；1 = 内核没有编入 port_hider（节点不存在）。
           MODDIR=${0%/*}
           sh "$MODDIR/port_hider.sh" --apply
           PHMODPFSD
@@ -1246,6 +1245,25 @@ jobs:
           #!/system/bin/sh
           # 在 KernelSU Manager 里点"操作"时执行：显示当前状态
           MODDIR=${0%/*}
+
+          if [ ! -e /proc/scene_hider ]; then
+              echo "=========================================="
+              echo " 内核不支持 Scene Port Hider"
+              echo "=========================================="
+              echo
+              echo "内核节点 /proc/scene_hider 不存在。"
+              echo "说明当前内核没有编入 port_hider，本模块"
+              echo "无法工作（模块本身是好的，只是内核缺件）。"
+              echo
+              echo "解决办法：刷入带 Scene Port Hider 的内核。"
+              echo
+              echo "诊断信息："
+              echo "  内核版本: $(uname -r)"
+              echo "  内核架构: $(uname -m)"
+              echo "  SELinux:  $(getenforce 2>/dev/null || echo 未知)"
+              exit 1
+          fi
+
           sh "$MODDIR/port_hider.sh" --status
           PHMODACTN
 
@@ -1261,6 +1279,33 @@ jobs:
 
           MODDIR=${0%/*}
           CONF="$MODDIR/config.conf"
+          PROP="$MODDIR/module.prop"
+
+          # 内核不支持时，把提示写进 module.prop 的 description。
+          # KSU 的 list_module() 每次都会重读 module.prop，
+          # 所以下次打开 Manager 就能看到，不用重启。
+          mark_unsupported() {
+              [ -f "$PROP" ] || return 0
+              # 去掉旧的 description 行，保证只有一行（module.prop 是 key=value）
+              grep -v '^description=' "$PROP" > "$PROP.tmp" 2>/dev/null
+              cat >> "$PROP.tmp" <<'DESC'
+          description=[内核不支持] 当前内核没有编入 port_hider，模块无法生效。/proc/scene_hider 不存在。请刷入带 Scene Port Hider 的内核。
+          DESC
+              mv -f "$PROP.tmp" "$PROP"
+              chmod 644 "$PROP" 2>/dev/null
+              echo "unsupported" > "$MODDIR/state"
+          }
+
+          mark_supported() {
+              [ -f "$PROP" ] || return 0
+              grep -v '^description=' "$PROP" > "$PROP.tmp" 2>/dev/null
+              cat >> "$PROP.tmp" <<'DESC'
+          description=让普通 App 探测不到 Scene 的本地控制端口。配置见 config.conf，点"操作"可查看状态。
+          DESC
+              mv -f "$PROP.tmp" "$PROP"
+              chmod 644 "$PROP" 2>/dev/null
+              echo "ok" > "$MODDIR/state"
+          }
 
           log() {
               echo "[$(date '+%H:%M:%S')] $*"
@@ -1291,8 +1336,10 @@ jobs:
               read_conf
 
               if ! wait_node; then
-                  log "内核节点 /proc/scene_hider 不存在"
-                  log "可能原因：内核未编入 port_hider，或 KernelSU 初始化失败"
+                  log "内核不支持 Scene Port Hider"
+                  log "  /proc/scene_hider 不存在 —— 当前内核没有编入 port_hider"
+                  log "  模块已装上，但功能不会生效"
+                  mark_unsupported
                   return 1
               fi
 
@@ -1304,6 +1351,7 @@ jobs:
 
               [ -n "${PORTS:-}" ] && echo "ports $PORTS" > /proc/scene_hider
 
+              mark_supported
               log "已应用配置 ENABLED=${ENABLED:-1} PORTS=${PORTS:-默认}"
               return 0
           }
@@ -1316,7 +1364,7 @@ jobs:
                   if [ -e /proc/scene_hider ]; then
                       cat /proc/scene_hider
                   else
-                      echo "内核节点不存在"
+                      echo "内核不支持 Scene Port Hider（/proc/scene_hider 不存在）"
                       exit 1
                   fi
                   ;;
@@ -1325,67 +1373,6 @@ jobs:
                   ;;
           esac
           PHMODMAIN
-
-          cat > $OUT/install.sh <<'PHMODINST'
-          #!/system/bin/sh
-          # 在手机上以 root 运行，安装/更新本模块
-          #
-          # 用法：
-          #   1. 把整个 scene_port_hider 目录推到手机，比如 /sdcard/scene_port_hider
-          #   2. su -c "sh /sdcard/scene_port_hider/install.sh"
-
-          set -e
-
-          SRC=$(cd "$(dirname "$0")" && pwd)
-          DST=/data/adb/modules/scene_port_hider
-
-          if [ "$(id -u)" != "0" ]; then
-              echo "需要 root：su -c \"sh $0\"" >&2
-              exit 1
-          fi
-
-          if [ ! -d /data/adb/modules ]; then
-              echo "/data/adb/modules 不存在，KernelSU 没装好？" >&2
-              exit 1
-          fi
-
-          # 先检查内核有没有编进 port_hider，免得装了个空壳
-          if [ ! -e /proc/scene_hider ]; then
-              echo "警告：/proc/scene_hider 不存在" >&2
-              echo "      说明当前内核没带 Scene Port Hider，模块装了也没用。" >&2
-              echo "      继续安装，但功能不会生效。" >&2
-          fi
-
-          mkdir -p "$DST"
-
-          cp -f "$SRC/module.prop"   "$DST/module.prop"
-          cp -f "$SRC/post-fs-data.sh" "$DST/post-fs-data.sh"
-          cp -f "$SRC/action.sh"     "$DST/action.sh"
-          cp -f "$SRC/port_hider.sh" "$DST/port_hider.sh"
-
-          # 不覆盖用户改过的配置
-          if [ ! -f "$DST/config.conf" ]; then
-              cp -f "$SRC/config.conf" "$DST/config.conf"
-              # webroot：KernelSU WebUI 页面入口
-              rm -rf "$DST/webroot"
-              cp -a "$SRC/webroot" "$DST/webroot" 2>/dev/null || true
-              echo "已写入默认 config.conf"
-          else
-              echo "保留现有 config.conf（未覆盖）"
-          fi
-
-          chmod 755 "$DST" "$DST/post-fs-data.sh" "$DST/action.sh" "$DST/port_hider.sh"
-          chmod 644 "$DST/module.prop" "$DST/config.conf"
-
-          echo "已安装到 $DST"
-
-          if [ -e /proc/scene_hider ]; then
-              sh "$DST/port_hider.sh" --apply
-              echo ""
-              echo "当前状态："
-              cat /proc/scene_hider
-          fi
-          PHMODINST
 
 
           
@@ -1907,7 +1894,7 @@ jobs:
           PHWEBHTML
           echo "[+] webroot/index.html $(wc -c < "$OUT/webroot/index.html") 字节"
 
-          chmod 755 "$OUT/post-fs-data.sh" "$OUT/action.sh" "$OUT/port_hider.sh" "$OUT/install.sh"
+          chmod 755 "$OUT/post-fs-data.sh" "$OUT/action.sh" "$OUT/port_hider.sh"
           chmod 644 "$OUT/module.prop" "$OUT/config.conf"
 
           echo "--- 模块文件 ---"
