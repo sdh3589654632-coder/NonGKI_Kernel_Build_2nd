@@ -870,8 +870,8 @@ jobs:
 
           echo
           echo "===== 4. 前置条件确认 ====="
-          # .config 在 device_kernel/out/ 下，而 KSU 可能在 device_kernel/KernelSU/kernel
-          # 或 $GITHUB_WORKSPACE/KernelSU/kernel，层级不固定，这里向上逐级找。
+          # 注意：本步骤排在 "Tune defconfig" / "Enable CONFIG_KPM" 之前，
+          # 那时 out/.config 还没生成。这一段只做尽力而为的提示，不阻断构建。
           OUT=""
           d="$KSU"
           while [ "$d" != "/" ] && [ -n "$d" ]; do
@@ -885,24 +885,14 @@ jobs:
             done
           fi
           if [ -z "$OUT" ]; then
-            echo "[X] 找不到 out/.config，无法确认前置条件"
-            find "$GITHUB_WORKSPACE" -maxdepth 5 -name .config -path '*/out/*' 2>/dev/null | head
-            exit 1
-          fi
-          echo "config: $OUT"
-          # Nova 的 Kconfig 比 BakaSU 多出 KSU_LSM_SECURITY_HOOKS 等项，
-          # 若 .config 里没有，后面 make 的 silentoldconfig 会进交互模式直接失败。
-          NEWCFG='CONFIG_KSU_LSM_SECURITY_HOOKS'
-          if [ -f "$OUT" ] && ! grep -q "^$NEWCFG=" "$OUT"; then
-            echo "$NEWCFG=n" >> "$OUT"
-            echo "[+] 已补 $NEWCFG=n"
-            ( cd "${GITHUB_WORKSPACE}/device_kernel" && \
-              make O=out ARCH=arm64 olddefconfig >/dev/null 2>&1 || true )
-          fi
-          grep -E '^CONFIG_KSU=|^CONFIG_KSU_LSM_SECURITY_HOOKS=|^CONFIG_SECURITY_SELINUX=|^CONFIG_SECURITY_SELINUX_DEVELOP=' "$OUT" || true
-          if ! grep -q '^CONFIG_SECURITY_SELINUX_DEVELOP=y' "$OUT"; then
-            echo "[!] CONFIG_SECURITY_SELINUX_DEVELOP 没开：enforcing_enabled() 会恒返回 true，"
-            echo "    permissive 的系统进程也会被拦。功能仍可用，但请知悉。"
+            echo "[i] out/.config 尚未生成（本步骤早于 defconfig 阶段），跳过配置检查。"
+          else
+            echo "config: $OUT"
+            grep -E '^CONFIG_KSU=|^CONFIG_KSU_LSM_SECURITY_HOOKS=|^CONFIG_SECURITY_SELINUX=|^CONFIG_SECURITY_SELINUX_DEVELOP=' "$OUT" || true
+            if ! grep -q '^CONFIG_SECURITY_SELINUX_DEVELOP=y' "$OUT"; then
+              echo "[!] CONFIG_SECURITY_SELINUX_DEVELOP 没开：enforcing_enabled() 会恒返回 true，"
+              echo "    permissive 的系统进程也会被拦。功能仍可用，但请知悉。"
+            fi
           fi
 
           echo "===== 完成 ====="
