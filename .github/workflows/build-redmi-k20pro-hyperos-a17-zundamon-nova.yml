@@ -447,6 +447,66 @@ jobs:
         uses: ./.github/workflows/patch-vpnhide
 
 
+
+      # ===== 启用 CONFIG_KPM（放宽版本门槛）=====
+      # SukiSU 的 KPM 代码被 ksu.c 里的 #ifdef KSU_CAN_USE_KPM 包住，
+      # 而该宏在 kernel_compat.h 里要求 >= 5.10，导致 4.14 上
+      # ksu_extension_kpm_get() 只走 #else 分支返回 0（管理器显示"不支持"）。
+      # 这里放宽到 4.14，并在 defconfig 打开 CONFIG_KPM=y。
+      # kpimg 已由 Inject KPM 步骤用 SukiSU 官方 android 版注入。
+
+      # ===== 为 4.14 补齐 __arm64_sys_truncate（kpimg supercall 入口）=====
+      # 设备日志: KP sukisu_kpm_supercall_install done: -95
+      # kpimg supercall 依赖 5.x 的 __arm64_sys_truncate(regs)；
+      # 4.14 是 sys_truncate(path, length)，需从 pt_regs 解包。
+      - name: Add __arm64_sys_truncate alias for KernelPatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+          F="fs/open.c"
+          if [ ! -f "$F" ]; then echo "[!] $F not found"; exit 0; fi
+          if grep -q "__arm64_sys_truncate" "$F"; then echo "[i] already present"; exit 0; fi
+          echo "[i] appending KernelPatch compat wrappers to $F"
+          echo "Ci8qCiAqIEtlcm5lbFBhdGNoL0tQTSBjb21wYXRpYmlsaXR5OiA0LjE0IGRlY2xhcmVzIHN5c2NhbGwgZW50cnkgcG9pbnRzIGFzCiAqIHN5c188bmFtZT4oY29uc3QgY2hhciBfX3VzZXIgKiwgbG9uZyksIHdoaWxlIExpbnV4IDUueCB1c2VzCiAqIF9fYXJtNjRfc3lzXzxuYW1lPihjb25zdCBzdHJ1Y3QgcHRfcmVncyAqKS4ga3BpbWcgbG9va3MgdXAKICogX19hcm02NF9zeXNfdHJ1bmNhdGUgdG8gaW5zdGFsbCBpdHMgc3VwZXJjYWxsIGVudHJ5IGFuZCByZXR1cm5zCiAqIC1FT1BOT1RTVVBQIHdoZW4gdGhlIHN5bWJvbCBpcyBtaXNzaW5nLCB3aGljaCBtYWtlcyBTdWtpU1UncyBLUE0gcHJvYmUKICogZmFpbCBhbmQgdGhlIG1hbmFnZXIgcmVwb3J0ICJub3Qgc3VwcG9ydGVkIi4gVGhlc2UgZm9yd2FyZGVycyBleHBvc2UgdGhlCiAqIDUueCBuYW1lcyBhbmQgdW5wYWNrIHRoZSByZWdpc3RlcnMgdGhlIHNhbWUgd2F5IDUueCBkb2VzLgogKi8KYXNtbGlua2FnZSBsb25nIF9fYXJtNjRfc3lzX3RydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gc3lzX3RydW5jYXRlKChjb25zdCBjaGFyIF9fdXNlciAqKXJlZ3MtPnJlZ3NbMF0sCgkJCSAgICAobG9uZylyZWdzLT5yZWdzWzFdKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X3N5c190cnVuY2F0ZSk7Cgphc21saW5rYWdlIGxvbmcgX19hcm02NF9zeXNfZnRydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gc3lzX2Z0cnVuY2F0ZSgodW5zaWduZWQgaW50KXJlZ3MtPnJlZ3NbMF0sCgkJCSAgICAgKG9mZl90KXJlZ3MtPnJlZ3NbMV0pOwp9CkVYUE9SVF9TWU1CT0xfR1BMKF9fYXJtNjRfc3lzX2Z0cnVuY2F0ZSk7CgojaWZkZWYgQ09ORklHX0NPTVBBVAphc21saW5rYWdlIGxvbmcgX19hcm02NF9jb21wYXRfc3lzX3RydW5jYXRlKGNvbnN0IHN0cnVjdCBwdF9yZWdzICpyZWdzKQp7CglyZXR1cm4gY29tcGF0X3N5c190cnVuY2F0ZSgoY29uc3QgY2hhciBfX3VzZXIgKilyZWdzLT5yZWdzWzBdLAoJCQkJICAgKGNvbXBhdF9vZmZfdClyZWdzLT5yZWdzWzFdKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X2NvbXBhdF9zeXNfdHJ1bmNhdGUpOwoKYXNtbGlua2FnZSBsb25nIF9fYXJtNjRfY29tcGF0X3N5c19mdHJ1bmNhdGUoY29uc3Qgc3RydWN0IHB0X3JlZ3MgKnJlZ3MpCnsKCXJldHVybiBjb21wYXRfc3lzX2Z0cnVuY2F0ZSgodW5zaWduZWQgaW50KXJlZ3MtPnJlZ3NbMF0sCgkJCQkgICAgKGNvbXBhdF9vZmZfdClyZWdzLT5yZWdzWzFdKTsKfQpFWFBPUlRfU1lNQk9MX0dQTChfX2FybTY0X2NvbXBhdF9zeXNfZnRydW5jYXRlKTsKI2VuZGlmCg==" | base64 -d >> "$F"
+          echo "--- tail of $F ---"
+          tail -45 "$F"
+      # ===== 兼容包装结束 =====
+
+      - name: Enable CONFIG_KPM (relax KSU_CAN_USE_KPM to 4.14)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd $GITHUB_WORKSPACE/device_kernel
+
+          echo "===== Enable CONFIG_KPM ====="
+
+          # 1. 放宽 KSU_CAN_USE_KPM 的版本门槛
+          KC="KernelSU/kernel/kernel_compat.h"
+          if [ ! -f "$KC" ]; then
+            echo "[!] $KC 不存在，跳过"
+            exit 0
+          fi
+          echo "--- before ---"
+          grep -n -B2 -A2 "KSU_CAN_USE_KPM" "$KC" | head -20
+          sed -i 's|^#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)|' "$KC"
+          echo "--- after ---"
+          grep -n -B2 -A2 "KSU_CAN_USE_KPM" "$KC" | head -20
+
+          # 2. defconfig 打开 CONFIG_KPM
+          D="arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}"
+          grep -q '^CONFIG_KPM=y' "$D" || echo 'CONFIG_KPM=y' >> "$D"
+          # Kconfig 里 KPM select KALLSYMS / KALLSYMS_ALL，确保没有被显式关掉
+          sed -i '/^# CONFIG_KALLSYMS_ALL is not set$/d' "$D"
+          sed -i '/^# CONFIG_KALLSYMS is not set$/d' "$D"
+          grep -q '^CONFIG_KALLSYMS=y'     "$D" || echo 'CONFIG_KALLSYMS=y'     >> "$D"
+          grep -q '^CONFIG_KALLSYMS_ALL=y' "$D" || echo 'CONFIG_KALLSYMS_ALL=y' >> "$D"
+
+          echo "--- defconfig KPM/KALLSYMS ---"
+          grep -E '^CONFIG_(KPM|KALLSYMS)' "$D" || true
+          echo "===== done ====="
+      # ===== 启用 CONFIG_KPM 结束 =====
+
       - name: Build Process
         uses: ./.github/workflows/build-process
 
@@ -510,11 +570,24 @@ jobs:
           chmod +x "$work/kptools"
           ls -lh "$work/kpimg" "$work/kptools"
 
+          # --- 修补 kpimg：绕过 has_wrapper 检查 ---
+          # 4.14 上 kpimg 探测到 syscall has_wrapper=0，导致
+          # sukisu_kpm_supercall_install 直接返回 -95，不再去查找
+          # __arm64_sys_truncate。内核侧已补该符号（fs/open.c），
+          # 这里把 0x1f590 的 cbz 改成 nop 让它继续往下走。
+          echo "[+] patching kpimg has_wrapper check"
+          python3 -c 'import struct,sys;p=sys.argv[1];d=bytearray(open(p,"rb").read());off=0x1f590;w=struct.unpack_from("<I",d,off)[0];print("[i] kpimg 0x%x = 0x%08x"%(off,w));assert w==0x34000400, "unexpected insn at 0x1f590: 0x%08x"%w;struct.pack_into("<I",d,off,0xD503201F);open(p,"wb").write(d);print("[+] patched has_wrapper check -> nop")' "$work/kpimg"
+          md5sum "$work/kpimg" | awk '{print "[i] kpimg md5: " $1}'
+
           echo "[+] kpimg info:"
           "$work/kptools" -k "$work/kpimg" 2>&1 | head -10 || true
 
-          echo "[+] patch: -k kpimg"
-          if ! "$work/kptools" -p -k "$work/kpimg" -i "$work/Image" -o "$work/Image.patched"; then
+          # 必须指定 superkey：kpimg 用它鉴权 supercall。
+          # 不指定时日志会打印 "root_key mode with empty superkey: root_superkey zeroed"，
+          # 导致 SukiSU 的 ABI 探测失败，管理器显示"不支持"。
+          SUPERKEY="sukisu_raphael_2026"
+          echo "[+] patch: -k kpimg -s <superkey>"
+          if ! "$work/kptools" -p -k "$work/kpimg" -s "$SUPERKEY" -i "$work/Image" -o "$work/Image.patched"; then
             echo "[!] patch failed, keep original image"
             rm -rf "$work"; exit 0
           fi
