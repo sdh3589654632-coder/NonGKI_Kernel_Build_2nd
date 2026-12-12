@@ -36,6 +36,13 @@ env:
 
   DEFCONFIG_SOURCE: ""
   DEFCONFIG_NAME : "raphael_defconfig"
+  # 必须定义：Tune defconfig / Enable CONFIG_KPM / Inject KPM 三处都用
+  # ${{ env.KERNEL_ARCH }} 拼路径。若不定义会展开成空串，
+  # 得到 arch//configs/... 这种不存在的路径：
+  #   - Tune defconfig 会命中 "不存在，跳过" 并 exit 0（静默失效）
+  #   - Enable CONFIG_KPM 的 CONFIG_KPM=y 根本写不进去
+  #   - Inject KPM 的 IMAGE_DIR 变成 out/arch//boot
+  KERNEL_ARCH: "arm64"
   DEFCONFIG_ORIGIN_IMAGE: ""
   DEFCONFIG_FROM_BOOT: false
 
@@ -467,6 +474,12 @@ jobs:
 
           # 2. defconfig 打开 CONFIG_KPM
           D="arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}"
+          echo "defconfig 路径: $D"
+          if [ ! -f "$D" ]; then
+            echo "[x] $D 不存在（请检查 env.KERNEL_ARCH / env.DEFCONFIG_NAME）"
+            echo "    当前目录: $(pwd)"
+            exit 1
+          fi
           grep -q '^CONFIG_KPM=y' "$D" || echo 'CONFIG_KPM=y' >> "$D"
           # Kconfig 里 KPM select KALLSYMS / KALLSYMS_ALL，确保没有被显式关掉
           sed -i '/^# CONFIG_KALLSYMS_ALL is not set$/d' "$D"
@@ -487,9 +500,12 @@ jobs:
 
           echo "===== Tune defconfig ====="
           D="arch/${{ env.KERNEL_ARCH }}/configs/${{ env.DEFCONFIG_NAME }}"
+          echo "defconfig 路径: $D"
           if [ ! -f "$D" ]; then
-            echo "[!] $D 不存在，跳过"
-            exit 0
+            echo "[x] $D 不存在，无法调优（请检查 env.KERNEL_ARCH / env.DEFCONFIG_NAME）"
+            echo "    当前目录: $(pwd)"
+            echo "    实际路径: $(ls -d arch/*/configs 2>/dev/null || echo '(无)')"
+            exit 1
           fi
 
           echo "--- before (IO / TCP / QDISC) ---"
@@ -522,7 +538,35 @@ jobs:
           echo "--- after (IO / TCP / QDISC) ---"
           grep -nE '^#? ?CONFIG_(IOSCHED_|DEFAULT_IOSCHED|DEFAULT_CFQ|CFQ_GROUP|DEFAULT_DEADLINE|DEFAULT_CUBIC|DEFAULT_BBR|TCP_CONG_BBR|TCP_CONG_CUBIC|TCP_CONG_ADVANCED|NET_SCH_FQ)' "$D" || true
 
-          # ---------- 3. 断言：关键项必须就位 ----------
+          # ---------- 3. CPU 调频：默认 schedutil ----------
+          # 原来默认 performance（永远满频），SM8150 会过热触发温控降频，反而帧率不稳
+          # 做法：先删掉所有 DEFAULT_GOV_* 行（无论 =y 还是 is not set），再统一追加
+          sed -i '/^#\? *CONFIG_CPU_FREQ_DEFAULT_GOV_/d' "$D"
+          echo 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' >> "$D"
+          # 保留 performance 作为运行时备选
+          grep -q '^CONFIG_CPU_FREQ_GOV_PERFORMANCE=y' "$D" || echo 'CONFIG_CPU_FREQ_GOV_PERFORMANCE=y' >> "$D"
+          # 注意：不要开 CONFIG_CPU_FREQ_GOV_INTERACTIVE。
+          # 本内核 drivers/cpufreq/cpufreq_interactive.c 停留在旧 API，
+          # clang18 + -Werror 下两处硬编译失败：
+          #   :1101 synchronize_sched() 隐式声明（4.14 已删除，改名 synchronize_rcu）
+          #   :1337 TRANSITION_LATENCY_LIMIT 未定义（4.14 已移除该宏）
+          # 打开会直接断掉整个 drivers/cpufreq 编译，导致 CI 「Process completed with exit code 2」。
+          # 因此这里必须显式关闭（若 defconfig 里残留了 =y，一并删掉）。
+          sed -i '/^#\? *CONFIG_CPU_FREQ_GOV_INTERACTIVE/d' "$D"
+          echo '# CONFIG_CPU_FREQ_GOV_INTERACTIVE is not set' >> "$D"
+
+          echo "--- after (CPUFREQ GOV) ---"
+          grep -nE '^#? ?CONFIG_CPU_FREQ_(DEFAULT_)?GOV' "$D" || true
+
+          # ---------- 4. 断言：关键项必须就位 ----------
+          for k in 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' \
+                   'CONFIG_CPU_FREQ_GOV_PERFORMANCE=y' \
+                   '# CONFIG_CPU_FREQ_GOV_INTERACTIVE is not set'; do
+            if ! grep -qxF "$k" "$D"; then
+              echo "[x] 缺少: $k"
+              exit 1
+            fi
+          done
           for k in 'CONFIG_IOSCHED_DEADLINE=y' 'CONFIG_IOSCHED_CFQ=y' \
                    'CONFIG_DEFAULT_IOSCHED="deadline"' 'CONFIG_DEFAULT_DEADLINE=y' \
                    'CONFIG_TCP_CONG_BBR=y' 'CONFIG_DEFAULT_BBR=y' \
@@ -575,7 +619,10 @@ jobs:
           if   [ -f "$IMAGE_DIR/Image.gz-dtb" ]; then MODE=gz-dtb
           elif [ -f "$IMAGE_DIR/Image.gz" ];     then MODE=gz
           elif [ -f "$IMAGE_DIR/Image" ];        then MODE=plain
-          else echo "[!] no Image, skip"; exit 0
+          else echo "[x] 在 $IMAGE_DIR 下没有找到 Image / Image.gz / Image.gz-dtb"
+               echo "    当前目录: $(pwd)"
+               ls -la out/arch/*/boot/ 2>/dev/null || echo "    out/arch/*/boot 不存在"
+               exit 1
           fi
           echo "[i] MODE=$MODE"
 
