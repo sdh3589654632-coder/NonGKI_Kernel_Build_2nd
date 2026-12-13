@@ -1,8 +1,7 @@
 name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, Droidspaces, SukiSU Nova)
 
-# [Nova 试验版] 管理器由 BakaSU 改为 SukiSU Nova,其余沿用下面的包2配置
-# 包2: SUSFS 2.4.0 + NoMount + DroidSpaces
-# 内核分支 zundamon-evo-mountapi (含 5.2 新挂载接口)
+# [Nova 变体] 管理器由 BakaSU 改为 SukiSU Nova,其余沿用下面的包1配置
+# 包1: SUSFS 2.4.0 + NoMount
 # 包含本地修复:
 #   1. susfs_run_sus_path_loop 的 SRCU 锁内 kern_path 问题 (睡死)
 #   2. susfs_extra_works 未初始化竞态 (卡第二屏)
@@ -37,7 +36,7 @@ env:
   DEFCONFIG_SOURCE: ""
   DEFCONFIG_NAME : "raphael_defconfig"
   # 必须定义：Tune defconfig / Enable CONFIG_KPM / Inject KPM 三处都用
-  # ${{ env.KERNEL_ARCH }} 拼路径。若不定义会展开成空串，
+  # ${{ env.KERNEL_ARCH }} 或 ${KERNEL_ARCH} 拼路径。若不定义会展开成空串，
   # 得到 arch//configs/... 这种不存在的路径：
   #   - Tune defconfig 会命中 "不存在，跳过" 并 exit 0（静默失效）
   #   - Enable CONFIG_KPM 的 CONFIG_KPM=y 根本写不进去
@@ -51,10 +50,10 @@ env:
   #   KERNELSU_BRANCH : "v4.2.0-rc3"
   # 改用 manual:直接 git clone 指定分支,分支不存在会直接报错,
   # 不再走 setup.sh(setup.sh 对不存在的分支只会静默留在默认分支)
-  KERNELSU_SOURCE : "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
   # 官方集成指南:非 GKI 手动 hook 用 builtin-new(main 是 kprobe/tracepoint 分支,面向 GKI)
   # 若 GitHub 上没有 builtin-new,把 KERNELSU_SOURCE 换成官方仓库:
   #   https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
+  KERNELSU_SOURCE : "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
   KERNELSU_BRANCH : "builtin-new"
 
   KERNELSU_AUTO_GET : "false"
@@ -120,7 +119,7 @@ env:
 
 jobs:
   build-kernel:
-    name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, Droidspaces, SukiSU Nova)
+    name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, SukiSU Nova)
     runs-on: ubuntu-24.04
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
@@ -130,15 +129,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-
-      - name: Check Nova remote branches
-        shell: bash
-        run: |
-          set +e
-          echo "== GitHub 上 SukiSU-Nova 的分支 =="
-          git ls-remote --heads https://github.com/SukiSU-Nova/SukiSU-Nova.git | sed 's#.*refs/heads/##'
-          echo "(需要其中有: ${KERNELSU_BRANCH})"
-          exit 0
 
 
       # ===== 预修补 curlx.sh（避免 -C - 断点续传导致下载损坏）=====
@@ -216,6 +206,35 @@ jobs:
           fi
           exit 0
 
+      - name: Diagnose set_memory real implementation vs generic stub (read-only)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          echo "== arch/arm64/include/asm/set_memory.h 是否存在 =="
+          ls -la arch/arm64/include/asm/set_memory.h 2>&1
+          [ -f arch/arm64/include/asm/set_memory.h ] && cat arch/arm64/include/asm/set_memory.h
+
+          echo "== arch/arm64/mm/pageattr.c 是否存在 =="
+          ls -la arch/arm64/mm/pageattr.c 2>&1
+          [ -f arch/arm64/mm/pageattr.c ] && echo "----- 内容 -----" && cat arch/arm64/mm/pageattr.c
+
+          echo "== arch/arm64/mm/Makefile 里有没有 pageattr =="
+          grep -n "pageattr" arch/arm64/mm/Makefile 2>/dev/null
+
+          echo "== Kconfig 里 ARCH_HAS_SET_MEMORY 相关 =="
+          grep -rn "ARCH_HAS_SET_MEMORY" arch/arm64/Kconfig mm/Kconfig 2>/dev/null
+
+          echo "== defconfig 里有没有打开 =="
+          grep -n "ARCH_HAS_SET_MEMORY\|DEBUG_SET_MODULE_RONX\|STRICT_KERNEL_RWX" arch/arm64/configs/${DEFCONFIG_NAME} 2>/dev/null
+
+          echo "== 这个内核的 PTE_RDONLY / PTE_WRITE / PTE_PXN 宏是否存在(搬运代码要依赖它们) =="
+          grep -rn "define PTE_RDONLY\|define PTE_WRITE\|define PTE_PXN" arch/arm64/include/asm/pgtable-prot.h 2>/dev/null
+
+          echo "== 谁在调用 include/linux/set_memory.h 里那几个空壳函数(KPM 用的入口) =="
+          grep -rln "set_memory_rw\|set_memory_ro\|set_memory_x(" drivers/kernelsu 2>/dev/null
+          exit 0
+
       # ===== 本地修复开始 =====
       - name: Apply local SUSFS fixes (sleep-of-death + init race)
         shell: bash
@@ -237,13 +256,209 @@ jobs:
 
           echo ""
           echo "=== 修复验证 ==="
-          grep -c 'susfs_reflag_sus_path_one' fs/susfs.c      | xargs echo "  susfs_reflag_sus_path_one (期望 2):" || true
-          grep -c 'susfs_extra_works_ready' fs/susfs.c        | xargs echo "  ready in susfs.c (期望 2):" || true
+          grep -c 'susfs_reflag_sus_path_one' fs/susfs.c | xargs echo "  susfs_reflag_sus_path_one (期望 2):" || true
+          grep -c 'susfs_extra_works_ready' fs/susfs.c   | xargs echo "  ready in susfs.c (期望 2):" || true
           echo "  hook 侧已加守卫的文件(Nova 若不直接调度 susfs_extra_works,这里可以为空):"
           grep -rl 'susfs_extra_works_ready' KernelSU/kernel kernel security include 2>/dev/null | sed 's/^/    /' || true
           echo "=========================================="
       # ===== 本地修复结束 =====
-      # ===== Nova / SUSFS 诊断(只读,不会让构建失败) =====
+
+      - name: Check Nova remote branches
+        shell: bash
+        run: |
+          set +e
+          echo "== GitHub 上 SukiSU-Nova 的分支 =="
+          git ls-remote --heads https://github.com/SukiSU-Nova/SukiSU-Nova.git | sed 's#.*refs/heads/##'
+          echo "(需要其中有: ${KERNELSU_BRANCH})"
+          exit 0
+
+      - name: Fix SUSFS defconfig lines
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          D=arch/arm64/configs/${DEFCONFIG_NAME}
+          # 1) CONFIG_KSU_SUSFS=y 重复:只留第一行
+          awk '!(/^CONFIG_KSU_SUSFS=y$/ && seen++)' "$D" > "$D.tmp" && mv "$D.tmp" "$D"
+          # 2) CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 缺 =y
+          sed -i 's/^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER$/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y/' "$D"
+          # KPM/KALLSYMS 不在这里手写:KPM_ENABLE+KPM_INLINE=true 时 build-ready 会自动写好,
+          # 并在 build-process 里由 KPM Patcher 真正对 Image 做二进制补丁,这里重复写反而没用。
+          echo "== 配置检查 =="
+          grep -n "KSU_SUSFS\|KPM\|KALLSYMS" "$D"
+          exit 0
+
+      # ===== 开启 KPROBES（堵 sock_diag 旁路）=====
+      # 背景：ss / netstat 走 NETLINK_INET_DIAG(netlink sock_diag)，完全绕开
+      #   /proc/net/tcp，所以 port_hider 的 seq_ops.show hook 拦不住它们。
+      #   实测：被隐藏的 uid 读 /proc/net/tcp 看不到 8765，但 ss -tln 照样列出。
+      #
+      # 依赖链（已在本机用 make olddefconfig 验证）：
+      #   config KPROBES
+      #       depends on MODULES        <- 当前内核 "# CONFIG_MODULES is not set"
+      #       depends on HAVE_KPROBES   <- 已是 y（arch/arm64/Kconfig select）
+      #       select KALLSYMS           <- 已是 y
+      #   config KRETPROBES
+      #       def_bool y; depends on KPROBES && HAVE_KRETPROBES  <- 自动跟随
+      #
+      # 已验证无副作用：把这份 defconfig 打开 MODULES 后跑 olddefconfig，
+      #   y->m 的项数 = 0，y->非y 的项数 = 0，
+      #   KSU / KSU_SUSFS / SELINUX / SECCOMP / OVERLAY_FS 全部保持 =y。
+      #   原因：这份 defconfig 是在无模块前提下写的，所有 tristate 都显式 =y。
+      #
+      # 关于 STRICT_KERNEL_RWX：kprobe 往只读 .text 写 BRK 走的是
+      #   arch/arm64/kernel/insn.c 的 patch_map(FIX_TEXT_POKE0) + fixmap 临时映射，
+      #   不依赖 set_memory_rw，所以 CONFIG_STRICT_KERNEL_RWX=y 不构成阻碍。
+      - name: Enable CONFIG_MODULES (KPROBES 不再需要)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          D="arch/${KERNEL_ARCH}/configs/${DEFCONFIG_NAME}"
+          echo "defconfig 路径: $D"
+          if [ ! -f "$D" ]; then
+            echo "[x] $D 不存在（检查 KERNEL_ARCH / DEFCONFIG_NAME）"
+            exit 1
+          fi
+
+          # ------------------------------------------------------------------
+          # 只开 CONFIG_MODULES。
+          #
+          # CONFIG_KPROBES 已经不开了：Scene Port Hider 的 bind() 拦截改走
+          #   tcp_prot.get_port / udp_prot.get_port / tcpv6_prot.get_port /
+          #   udpv6_prot.get_port
+          # 这四个字段。struct proto 是 .data 里的普通全局变量(非 const)，
+          # 且这四个结构体都是 EXPORT_SYMBOL 的，port_hider.o 又是和 ksu.o
+          # 一起内建进 vmlinux 的，链接期不受限制 —— 根本不需要 kprobe。
+          # 少开 KPROBES 也就少一份 int3/xol 指令改写，开机风险更低。
+          # ------------------------------------------------------------------
+
+          # 先清掉可能存在的否定行，避免同一项出现两次（后者会覆盖前者）
+          sed -i '/^# CONFIG_MODULES is not set$/d'  "$D"
+          sed -i '/^CONFIG_MODULES=/d'               "$D"
+
+          echo 'CONFIG_MODULES=y'    >> "$D"
+
+          echo "--- defconfig 里的结果 ---"
+          grep -nE '^CONFIG_MODULES=|^# CONFIG_MODULES|^CONFIG_KALLSYMS' "$D" || true
+
+          # 断言只看 CONFIG_MODULES。
+          # 注意：不要再断言 CONFIG_HAVE_KPROBES —— 它是 arch/arm64/Kconfig 里
+          # 用 select 出来的符号，正常情况下**永远不会**出现在 defconfig 里，
+          # 拿它做 grep 断言必然误报。
+          if grep -q '^CONFIG_MODULES=y$' "$D"; then
+            echo "[OK] CONFIG_MODULES=y"
+          else
+            echo "[x] CONFIG_MODULES 没能写成 y，中止"
+            exit 1
+          fi
+
+          # KALLSYMS 是 KSU/SUSFS 的功能依赖，只警告不中止
+          if grep -q '^CONFIG_KALLSYMS=y$' "$D"; then
+            echo "[OK] CONFIG_KALLSYMS=y"
+          else
+            echo "[!] defconfig 里没有显式 CONFIG_KALLSYMS=y（可能靠 select 生效），继续"
+          fi
+          exit 0
+
+      - name: Port rejected SUSFS hunks (experimental)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          # 被拒的 hunk 都是 include/extern/小块插入,放宽上下文(fuzz 3)重试一次
+          for r in $(find . -name "*.rej" -not -path "./.git/*"); do
+            echo "===== $r ====="
+            if patch -p0 -F3 --no-backup-if-mismatch --dry-run < "$r" > /tmp/rej_try.log 2>&1; then
+              patch -p0 -F3 --no-backup-if-mismatch < "$r" && echo "[ok] 已应用" && rm -f "$r"
+            else
+              echo "[skip] 仍无法应用,保留 .rej"; cat /tmp/rej_try.log | head -20
+            fi
+          done
+          echo "== 仍未解决的 .rej =="; find . -name "*.rej" -not -path "./.git/*"
+          exit 0
+
+      - name: Dump Nova hook files (for adapting the local fix)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel/KernelSU/kernel
+          echo "===== hook/setuid_hook.c ====="; head -150 hook/setuid_hook.c
+          echo "===== Kconfig (KSU_LSM_SECURITY_HOOKS / SUSFS_INLINE_HOOK) ====="
+          grep -n -A12 "config KSU_LSM_SECURITY_HOOKS\|config KSU_SUSFS_INLINE_HOOK" Kconfig | head -60
+          echo "===== Makefile 里 lsm_hooks / manual / INLINE_HOOK 相关 ====="
+          grep -n "lsm_hooks\|manual\|INLINE_HOOK\|ultralegacy" Makefile hook/Makefile 2>/dev/null | head -30
+          echo "===== lsm_hooks_manual.c 外层条件 ====="
+          grep -n "^#if\|^#ifdef\|^#ifndef\|^#else\|^#endif\|ksu_hide_setprocattr" hook/lsm_hooks_manual.c | head -30
+          echo "===== ksu.c 里 susfs_extra_works 附近(Nova 自己是否已初始化) ====="
+          sed -n 290,340p ksu.c
+          echo "===== setuid_hook.c 被修补的位置附近 ====="
+          sed -n 1,6p hook/setuid_hook.c; echo ...; sed -n 44,64p hook/setuid_hook.c
+          echo "===== 谁调用 susfs_init / INIT_WORK(susfs_extra_works) / 置位 ready ====="
+          cd $GITHUB_WORKSPACE/device_kernel
+          grep -rn "susfs_init\b\|susfs_init(" KernelSU/kernel fs/susfs.c 2>/dev/null | head -20
+          grep -rn "INIT_WORK(&susfs_extra_works\|susfs_extra_works_ready" KernelSU/kernel fs 2>/dev/null | head -20
+          echo "===== 这个文件是不是被别的 .c include 进去的 ====="
+          grep -rn "setuid_hook" KernelSU/kernel --include=*.c --include=*.h --include=Makefile 2>/dev/null | head -10
+          exit 0
+
+      - name: Locate ksu_hide_setprocattr (link error)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          echo "== 内核里谁引用了它(调用点) =="
+          grep -rn "ksu_hide_setprocattr" . --include=*.c --include=*.h --include=*.patch -I 2>/dev/null | grep -v "^./out/" | head -20
+          echo "== Nova 自己有没有定义/声明 =="
+          grep -rn "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null | head -10
+          echo "== 补丁仓库和 /tmp/Patches 里谁带来的 =="
+          grep -rln "ksu_hide_setprocattr" NonGKI_Kernel_Patches /tmp/Patches 2>/dev/null | head -10
+          echo "== hooks.c 里 selinux_setprocattr 附近 =="
+          grep -n -B4 -A4 "ksu_hide_setprocattr" security/selinux/hooks.c | head -40
+          exit 0
+
+      - name: Stub ksu_hide_setprocattr when KSU does not provide it
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          echo "== KSU 里出现它的位置 =="
+          grep -rn "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null | head -10
+          echo "== 声明与调用点(核对签名用) =="
+          grep -rn "ksu_hide_setprocattr" security fs include drivers/kernelsu --include=*.c --include=*.h 2>/dev/null | head -20
+          # 声明是 int/long 返回就返回 0,否则 void
+          RET=void
+          grep -rhE "(int|long)[[:space:]]+ksu_hide_setprocattr" security fs include drivers/kernelsu 2>/dev/null | head -1 | grep -q . && RET=int
+          {
+            echo '#include <linux/types.h>'
+            echo '#include <linux/compiler.h>'
+            echo "__weak ${RET} ksu_hide_setprocattr(const char *name, void *value, size_t size)"
+            echo '{'
+            [ "$RET" = int ] && echo '	return 0;'
+            echo '}'
+          } > fs/ksu_stub.c
+          grep -q "ksu_stub.o" fs/Makefile || printf '\nobj-y += ksu_stub.o\n' >> fs/Makefile
+          echo "== 生成的桩 =="; cat fs/ksu_stub.c
+          echo "::warning::ksu_hide_setprocattr 用空桩顶替,对应的隐藏逻辑不会生效(经确认:Nova 的 LSM hook list 已经走同一个 inline 实现,这里顶掉的是重复调用)"
+          exit 0
+
+      - name: Dump pagemap_read (for manual SUS_MAP patch)
+        shell: bash
+        run: |
+          set +e
+          cd $GITHUB_WORKSPACE/device_kernel
+          F=fs/proc/task_mmu.c
+          [ -f "$F.rej" ] || { echo "[i] task_mmu.c.rej 不存在,说明上一步已经补上了,不需要手工改"; exit 0; }
+          echo "== susfs_def.h 是否已被 include(前面成功的 hunk 之一) =="
+          grep -n "susfs_def.h" "$F"
+          echo "== SUSFS_IS_INODE_SUS_MAP 宏定义在哪 =="
+          grep -rn "define SUSFS_IS_INODE_SUS_MAP" include 2>/dev/null
+          echo "== pagemap_read 函数全文(行号) =="
+          awk '/^static ssize_t pagemap_read\(/{f=1} f{print NR": "$0} f && /^}/{c++; if(c==1) exit}' "$F"
+          echo "== 函数里有没有已声明的 vma 变量 =="
+          awk '/^static ssize_t pagemap_read\(/{f=1} f{print} f && /^}/{exit}' "$F" | grep -n "vm_area_struct \*vma\|struct vm_area_struct"
+          exit 0
+
       - name: Diagnose SUSFS integration
         shell: bash
         run: |
@@ -279,23 +494,6 @@ jobs:
           cd $GITHUB_WORKSPACE/device_kernel
           mkdir -p $GITHUB_WORKSPACE/rej_out
           find . -name "*.rej" -not -path "./.git/*" -exec cp --parents {} $GITHUB_WORKSPACE/rej_out/ \; 2>/dev/null
-          exit 0
-
-      - name: Dump pagemap_read (for manual SUS_MAP patch)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          F=fs/proc/task_mmu.c
-          [ -f "$F.rej" ] || { echo "[i] task_mmu.c.rej 不存在,说明上一步已经补上了,不需要手工改"; exit 0; }
-          echo "== susfs_def.h 是否已被 include(前面 3 个成功的 hunk 之一) =="
-          grep -n "susfs_def.h" "$F"
-          echo "== SUSFS_IS_INODE_SUS_MAP 宏定义在哪 =="
-          grep -rn "define SUSFS_IS_INODE_SUS_MAP" include 2>/dev/null
-          echo "== pagemap_read 函数全文(行号) =="
-          awk '/^static ssize_t pagemap_read\(/{f=1} f{print NR": "$0} f && /^}/{c++; if(c==1) exit}' "$F"
-          echo "== 函数里有没有已声明的 vma 变量 =="
-          awk '/^static ssize_t pagemap_read\(/{f=1} f{print} f && /^}/{exit}' "$F" | grep -n "vm_area_struct \*vma\|struct vm_area_struct"
           exit 0
 
       - uses: actions/upload-artifact@v4
@@ -445,12 +643,10 @@ jobs:
            * 里有 `void ksu_persistent_allow_list();` 这类旧式无原型声明，
            * 内核树带着 -Wstrict-prototypes -Werror 编译会直接报错。
            *
-           * allowlist.h 里真正的符号是 __ksu_is_allow_uid_for_current()，
-           * 带下划线前缀；ksu_is_allow_uid_for_current 只是它的宏别名
-           * （见 allowlist.h:36）。所以要声明的是带下划线的那个，
-           * 否则编译期没有宏可以展开，链接期就会 undefined symbol。
+           * 也不需要再 extern __ksu_is_allow_uid_for_current()：
+           * 名单判定已经排在 KSU 放行之前（见 sph_proc_should_hide()），
+           * 勾选过的 uid 一律隐藏，不再问 KSU 它有没有 root。
            */
-          extern bool __ksu_is_allow_uid_for_current(uid_t uid);
 
           /*
            * selinux_state / enforcing_enabled()：drivers/kernelsu/Makefile 里已经
@@ -466,6 +662,9 @@ jobs:
           extern struct proto udp_prot;
           extern struct proto tcpv6_prot;
           extern struct proto udpv6_prot;
+
+          /* TCP 的 get_port 实现（bind 时分配端口用） */
+          extern int inet_csk_get_port(struct sock *sk, unsigned short snum);
 
           /*
            * 注意：tcp4_seq_afinfo / tcp6_seq_afinfo 是 static 的，不能 extern 引用
@@ -485,6 +684,16 @@ jobs:
           static int (*orig_tcp4_seq_show)(struct seq_file *seq, void *v);
           static int (*orig_tcp6_seq_show)(struct seq_file *seq, void *v);
 
+          /*
+           * bind() 探测用的原指针。
+           * get_port 的签名固定为 int (*)(struct sock *, unsigned short)，
+           * tcp_prot 与 tcpv6_prot 在 4.14 上都指向 inet_csk_get_port。
+           */
+          static int (*orig_tcp4_get_port)(struct sock *sk, unsigned short snum);
+          static int (*orig_tcp6_get_port)(struct sock *sk, unsigned short snum);
+          static int (*orig_udp4_get_port)(struct sock *sk, unsigned short snum);
+          static int (*orig_udp6_get_port)(struct sock *sk, unsigned short snum);
+
           /* ------------------------------------------------------------------ */
           /* 配置                                                                */
           /* ------------------------------------------------------------------ */
@@ -499,6 +708,7 @@ jobs:
 
           static atomic64_t sph_hit_connect = ATOMIC64_INIT(0);
           static atomic64_t sph_hit_proc = ATOMIC64_INIT(0);
+          static atomic64_t sph_hit_bind = ATOMIC64_INIT(0);
 
           static bool sph_port_is_protected(unsigned short port)
           {
@@ -576,19 +786,28 @@ jobs:
 
           	uid = (uid_t)current_uid().val;
 
-          	if (uid == 0 || uid == 1000 || uid == 2000)
-          		return false;
-
-          	if (__ksu_is_allow_uid_for_current(uid))
-          		return false;
-
+          	/*
+          	 * 名单优先：只要这个 uid 被明确勾选，就先挡上。
+          	 * 这里刻意把 KSU 放行判定放到后面 —— 否则一个 App 一旦从
+          	 * KernelSU 拿到 root（例如用户给它开了"根权限"做别的用），
+          	 * __ksu_is_allow_uid_for_current() 就会返回 true，
+          	 * 整个 port_hider 对它当场失效，等于被它自己"授权"绕过了。
+          	 * 用户勾选这个 uid 的语义就是"连它也要骗"。
+          	 */
           	if (task->tgid == 1)
           		return false;
 
           	if (!sph_selinux_enforcing())
           		return false;
 
-          	return sph_uid_is_target(uid);
+          	if (!sph_uid_is_target(uid))
+          		return false;
+
+          	/* 内核线程不骗（PVS/kswapd 之类不该被卷进来） */
+          	if (task->flags & PF_KTHREAD)
+          		return false;
+
+          	return true;
           }
 
           /* 把端口换掉，地址本身用内核里已有的那份 */
@@ -644,6 +863,80 @@ jobs:
           {
           	sph_should_redirect(uaddr);
           	return orig_ip6_dgram_connect(sk, uaddr, addr_len);
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* bind() hook —— 挡"自己绑一下看会不会 EADDRINUSE"这类探测            */
+          /* ------------------------------------------------------------------ */
+
+          /*
+           * 第三条泄露路径：App 不去 connect、也不读 /proc/net/tcp，
+           * 而是自己 socket()+bind() 试一下目标端口：
+           *   绑成功  -> 端口空着 -> 没装 Scene
+           *   EADDRINUSE -> 端口被占 -> 装了 Scene
+           *
+           * bind() 的调用链是
+           *   SYSCALL_DEFINE3(bind) -> sock->ops->bind() -> inet_bind()
+           *   -> __inet_bind() -> sk->sk_prot->get_port(sk, port)
+           * 其中 inet_bind 已经先把端口解析成 snum 并做完了权限检查，
+           * 真正决定"能不能占用"的是 get_port。把 tcp_prot/udp_prot 的
+           * get_port 换掉，就能在分配之前直接拒绝。
+           *
+           * 注意：
+           *  - get_port 只在 snum != 0（显式指定端口）时才会带着我们要的端口进来；
+           *    snum == 0 是"随便给我一个"，不可能是探测端口，直接放行。
+           *  - 这里没有改 uaddr，也不再依赖 sin_port 的字节序，纯看 snum，
+           *    所以 IPv4/IPv6 共用同一套逻辑。
+           */
+          static bool sph_bind_should_deny(unsigned short snum)
+          {
+          	if (!snum)
+          		return false;
+
+          	if (!sph_proc_should_hide())
+          		return false;
+
+          	if (!sph_port_is_protected(snum))
+          		return false;
+
+          	atomic64_inc(&sph_hit_bind);
+          	return true;
+          }
+
+          /*
+           * 返回 -EADDRINUSE，与"端口真被别人占了"时内核给出的错误完全一致，
+           * 探测方无法区分。
+           */
+          static int sph_tcp4_get_port(struct sock *sk, unsigned short snum)
+          {
+          	if (sph_bind_should_deny(snum))
+          		return -EADDRINUSE;
+
+          	return orig_tcp4_get_port(sk, snum);
+          }
+
+          static int sph_tcp6_get_port(struct sock *sk, unsigned short snum)
+          {
+          	if (sph_bind_should_deny(snum))
+          		return -EADDRINUSE;
+
+          	return orig_tcp6_get_port(sk, snum);
+          }
+
+          static int sph_udp4_get_port(struct sock *sk, unsigned short snum)
+          {
+          	if (sph_bind_should_deny(snum))
+          		return -EADDRINUSE;
+
+          	return orig_udp4_get_port(sk, snum);
+          }
+
+          static int sph_udp6_get_port(struct sock *sk, unsigned short snum)
+          {
+          	if (sph_bind_should_deny(snum))
+          		return -EADDRINUSE;
+
+          	return orig_udp6_get_port(sk, snum);
           }
 
           /* ------------------------------------------------------------------ */
@@ -833,6 +1126,8 @@ jobs:
           		   (orig_tcp4_seq_show != NULL) + (orig_tcp6_seq_show != NULL));
           	seq_printf(m, "hit_connect: %lld\n",
           		   (long long)atomic64_read(&sph_hit_connect));
+          	seq_printf(m, "hit_bind: %lld\n",
+          		   (long long)atomic64_read(&sph_hit_bind));
           	seq_printf(m, "hit_proc: %lld\n",
           		   (long long)atomic64_read(&sph_hit_proc));
           	return 0;
@@ -982,8 +1277,21 @@ jobs:
           	orig_tcp_v6_connect = (void *)tcpv6_prot.connect;
           	orig_ip6_dgram_connect = (void *)udpv6_prot.connect;
 
+          	orig_tcp4_get_port = (void *)tcp_prot.get_port;
+          	orig_tcp6_get_port = (void *)tcpv6_prot.get_port;
+          	orig_udp4_get_port = (void *)udp_prot.get_port;
+          	orig_udp6_get_port = (void *)udpv6_prot.get_port;
+
           	if (!orig_tcp_v4_connect || !orig_ip4_dgram_connect) {
           		pr_err("scene_hider: tcp_prot/udp_prot 原 connect 为空\n");
+          		return -ENODEV;
+          	}
+
+          	if (!orig_tcp4_get_port || !orig_tcp6_get_port ||
+          	    !orig_udp4_get_port || !orig_udp6_get_port) {
+          		pr_err("scene_hider: get_port 原指针为空 tcp4=%pS tcp6=%pS udp4=%pS udp6=%pS\n",
+          		       orig_tcp4_get_port, orig_tcp6_get_port,
+          		       orig_udp4_get_port, orig_udp6_get_port);
           		return -ENODEV;
           	}
 
@@ -999,6 +1307,12 @@ jobs:
           	WRITE_ONCE(tcpv6_prot.connect, sph_tcp_v6_connect);
           	WRITE_ONCE(udpv6_prot.connect, sph_ip6_dgram_connect);
           	n = 4;
+
+          	WRITE_ONCE(tcp_prot.get_port, sph_tcp4_get_port);
+          	WRITE_ONCE(tcpv6_prot.get_port, sph_tcp6_get_port);
+          	WRITE_ONCE(udp_prot.get_port, sph_udp4_get_port);
+          	WRITE_ONCE(udpv6_prot.get_port, sph_udp6_get_port);
+          	n += 4;
 
           	/* 两条 /proc/net 泄露路径。挂不上不算失败，只是那半边没生效。 */
           	err = sph_hook_proc_show("/proc/net/tcp", &orig_tcp4_seq_show,
@@ -1025,6 +1339,11 @@ jobs:
           	WRITE_ONCE(udp_prot.connect, orig_ip4_dgram_connect);
           	WRITE_ONCE(tcpv6_prot.connect, orig_tcp_v6_connect);
           	WRITE_ONCE(udpv6_prot.connect, orig_ip6_dgram_connect);
+
+          	WRITE_ONCE(tcp_prot.get_port, orig_tcp4_get_port);
+          	WRITE_ONCE(tcpv6_prot.get_port, orig_tcp6_get_port);
+          	WRITE_ONCE(udp_prot.get_port, orig_udp4_get_port);
+          	WRITE_ONCE(udpv6_prot.get_port, orig_udp6_get_port);
 
           	sph_unhook_proc_show("/proc/net/tcp", orig_tcp4_seq_show);
           	sph_unhook_proc_show("/proc/net/tcp6", orig_tcp6_seq_show);
@@ -1121,20 +1440,19 @@ jobs:
             # 存在、读写正常，但 hit_connect 永远是 0。
             python3 - "$CI" <<'PHWIREINIT' || exit 1
           import io, sys
-          import re
           p = sys.argv[1]
           s = io.open(p, encoding='utf-8').read()
 
           # 锚点：kernelsu_init() 里那一行 "\tksu_selinux_hide_init();"
           # 在 Nova builtin-new 的 ksu.c 里唯一存在（第 323 行）。
-          # 注意不能只写 'ksu_selinux_hide_init();' 不带上行首 tab，
-          # 否则可能匹配到别处；也不能去解析函数体（'static int __init'
-          # 中间的 __init 会让 'int\s+kernelsu_init' 这种正则直接失配）。
+          # 不能只写 'ksu_selinux_hide_init();' 不带上行首 tab，否则可能匹配到别处；
+          # 更不能去解析函数体：'static int __init kernelsu_init' 中间的 __init
+          # 会让 'int\s+kernelsu_init' 这种正则直接失配。
           anchor = "\tksu_selinux_hide_init();\n"
           n = s.count(anchor)
           if n != 1:
               sys.stderr.write(
-                  "[X] 锚点 '\\tksu_selinux_hide_init();' 出现 %d 次，应为 1\n" % n)
+                  "[X] 锚点 ksu_selinux_hide_init(); 出现 %d 次，应为 1\n" % n)
               sys.exit(1)
 
           ins = (anchor
@@ -1242,162 +1560,6 @@ jobs:
         uses: ./.github/workflows/patch-vpnhide
 
 
-      - name: Fix SUSFS defconfig lines
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          D=arch/arm64/configs/${DEFCONFIG_NAME}
-          # 1) CONFIG_KSU_SUSFS=y 重复(日志里 "reassigning to symbol KSU_SUSFS"):只留第一行
-          awk '!(/^CONFIG_KSU_SUSFS=y$/ && seen++)' "$D" > "$D.tmp" && mv "$D.tmp" "$D"
-          # 2) CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 缺 =y(Nova 的 Kconfig 里有这个选项)
-          sed -i 's/^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER$/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y/' "$D"
-          # KPM/KALLSYMS 不在这里手写:KPM_ENABLE+KPM_INLINE=true 时 build-ready 会自动写好,
-          # 并在 build-process 里由 KPM Patcher 真正对 Image 做二进制补丁,这里重复写反而没用。
-          echo "== 配置检查 =="
-          grep -n "KSU_SUSFS\|KPM\|KALLSYMS" "$D"
-          exit 0
-
-      # ===== 开启 KPROBES（堵 sock_diag 旁路）=====
-      # 背景：ss / netstat 走 NETLINK_INET_DIAG(netlink sock_diag)，完全绕开
-      #   /proc/net/tcp，所以 port_hider 的 seq_ops.show hook 拦不住它们。
-      #   实测：被隐藏的 uid 读 /proc/net/tcp 看不到 8765，但 ss -tln 照样列出。
-      #
-      # 依赖链（已在本机用 make olddefconfig 验证）：
-      #   config KPROBES
-      #       depends on MODULES        <- 当前内核 "# CONFIG_MODULES is not set"
-      #       depends on HAVE_KPROBES   <- 已是 y（arch/arm64/Kconfig select）
-      #       select KALLSYMS           <- 已是 y
-      #   config KRETPROBES
-      #       def_bool y; depends on KPROBES && HAVE_KRETPROBES  <- 自动跟随
-      #
-      # 已验证无副作用：把这份 defconfig 打开 MODULES 后跑 olddefconfig，
-      #   y->m 的项数 = 0，y->非y 的项数 = 0，
-      #   KSU / KSU_SUSFS / SELINUX / SECCOMP / OVERLAY_FS 全部保持 =y。
-      #   原因：这份 defconfig 是在无模块前提下写的，所有 tristate 都显式 =y。
-      #
-      # 关于 STRICT_KERNEL_RWX：kprobe 往只读 .text 写 BRK 走的是
-      #   arch/arm64/kernel/insn.c 的 patch_map(FIX_TEXT_POKE0) + fixmap 临时映射，
-      #   不依赖 set_memory_rw，所以 CONFIG_STRICT_KERNEL_RWX=y 不构成阻碍。
-      - name: Enable CONFIG_MODULES + CONFIG_KPROBES
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          D="arch/${KERNEL_ARCH}/configs/${DEFCONFIG_NAME}"
-          echo "defconfig 路径: $D"
-          if [ ! -f "$D" ]; then
-            echo "[x] $D 不存在（检查 KERNEL_ARCH / DEFCONFIG_NAME）"
-            exit 1
-          fi
-
-          # 先清掉可能存在的否定行，避免同一项出现两次（后者会覆盖前者）
-          sed -i '/^# CONFIG_MODULES is not set$/d'  "$D"
-          sed -i '/^# CONFIG_KPROBES is not set$/d'  "$D"
-          sed -i '/^CONFIG_MODULES=/d'               "$D"
-          sed -i '/^CONFIG_KPROBES=/d'               "$D"
-
-          echo 'CONFIG_MODULES=y'    >> "$D"
-          echo 'CONFIG_KPROBES=y'    >> "$D"
-          # KRETPROBES 是 def_bool y，不需要显式写；写了也无害，这里不写以免
-          # 将来 Kconfig 改动导致 olddefconfig 报警。
-
-          echo "--- defconfig 里的结果 ---"
-          grep -nE '^CONFIG_MODULES=|^CONFIG_KPROBES=|^# CONFIG_MODULES|^# CONFIG_KPROBES|^CONFIG_HAVE_KPROBES|^CONFIG_KALLSYMS' "$D" || true
-
-          # 断言：必须存在且为 y，否则直接失败，省得白跑 40 分钟
-          for k in CONFIG_MODULES CONFIG_KPROBES CONFIG_HAVE_KPROBES CONFIG_KALLSYMS; do
-            if grep -q "^${k}=y$" "$D"; then
-              echo "[OK] ${k}=y"
-            else
-              echo "[x] ${k} 没有 =y，KPROBES 依赖链不成立，中止"
-              exit 1
-            fi
-          done
-          exit 0
-
-      - name: Port rejected SUSFS hunks (experimental)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          # 被拒的 hunk 都是 include/extern/小块插入,放宽上下文(fuzz 3)重试一次
-          for r in $(find . -name "*.rej" -not -path "./.git/*"); do
-            echo "===== $r ====="
-            if patch -p0 -F3 --no-backup-if-mismatch --dry-run < "$r" > /tmp/rej_try.log 2>&1; then
-              patch -p0 -F3 --no-backup-if-mismatch < "$r" && echo "[ok] 已应用" && rm -f "$r"
-            else
-              echo "[skip] 仍无法应用,保留 .rej"; cat /tmp/rej_try.log | head -20
-            fi
-          done
-          echo "== 仍未解决的 .rej =="; find . -name "*.rej" -not -path "./.git/*"
-          exit 0
-
-      - name: Dump Nova hook files (for adapting the local fix)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel/KernelSU/kernel
-          echo "===== hook/setuid_hook.c ====="; head -150 hook/setuid_hook.c
-          echo "===== Kconfig (KSU_LSM_SECURITY_HOOKS / SUSFS_INLINE_HOOK) ====="
-          grep -n -A12 "config KSU_LSM_SECURITY_HOOKS\|config KSU_SUSFS_INLINE_HOOK" Kconfig | head -60
-          echo "===== Makefile 里 lsm_hooks / manual / INLINE_HOOK 相关 ====="
-          grep -n "lsm_hooks\|manual\|INLINE_HOOK\|ultralegacy" Makefile hook/Makefile 2>/dev/null | head -30
-          echo "===== lsm_hooks_manual.c 外层条件 ====="
-          grep -n "^#if\|^#ifdef\|^#ifndef\|^#else\|^#endif\|ksu_hide_setprocattr" hook/lsm_hooks_manual.c | head -30
-          echo "===== ksu.c 里 susfs_extra_works 附近(Nova 自己是否已初始化) ====="
-          sed -n 290,340p ksu.c
-          echo "===== setuid_hook.c 被修补的位置附近 ====="
-          sed -n 1,6p hook/setuid_hook.c; echo ...; sed -n 44,64p hook/setuid_hook.c
-          echo "===== 谁调用 susfs_init / INIT_WORK(susfs_extra_works) / 置位 ready ====="
-          cd $GITHUB_WORKSPACE/device_kernel
-          grep -rn "susfs_init\b\|susfs_init(" KernelSU/kernel fs/susfs.c 2>/dev/null | head -20
-          grep -rn "INIT_WORK(&susfs_extra_works\|susfs_extra_works_ready" KernelSU/kernel fs 2>/dev/null | head -20
-          echo "===== 这个文件是不是被别的 .c include 进去的 ====="
-          grep -rn "setuid_hook" KernelSU/kernel --include=*.c --include=*.h --include=Makefile 2>/dev/null | head -10
-          exit 0
-
-      - name: Locate ksu_hide_setprocattr (link error)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          echo "== 内核里谁引用了它(调用点) =="
-          grep -rn "ksu_hide_setprocattr" . --include=*.c --include=*.h --include=*.patch -I 2>/dev/null | grep -v "^./out/" | head -20
-          echo "== Nova 自己有没有定义/声明 =="
-          grep -rn "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null | head -10
-          echo "== 补丁仓库和 /tmp/Patches 里谁带来的 =="
-          grep -rln "ksu_hide_setprocattr" NonGKI_Kernel_Patches /tmp/Patches 2>/dev/null | head -10
-          echo "== hooks.c 里 selinux_setprocattr 附近 =="
-          grep -n -B4 -A4 "ksu_hide_setprocattr" security/selinux/hooks.c | head -40
-          exit 0
-
-      - name: Stub ksu_hide_setprocattr when KSU does not provide it
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          echo "== KSU 里出现它的位置 =="
-          grep -rn "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null | head -10
-          echo "== 声明与调用点(核对签名用) =="
-          grep -rn "ksu_hide_setprocattr" security fs include drivers/kernelsu --include=*.c --include=*.h 2>/dev/null | head -20
-          # 声明是 int/long 返回就返回 0,否则 void
-          RET=void
-          grep -rhE "(int|long)[[:space:]]+ksu_hide_setprocattr" security fs include drivers/kernelsu 2>/dev/null | head -1 | grep -q . && RET=int
-          {
-            echo '#include <linux/types.h>'
-            echo '#include <linux/compiler.h>'
-            echo "__weak ${RET} ksu_hide_setprocattr(const char *name, void *value, size_t size)"
-            echo '{'
-            [ "$RET" = int ] && echo '	return 0;'
-            echo '}'
-          } > fs/ksu_stub.c
-          grep -q "ksu_stub.o" fs/Makefile || printf '\nobj-y += ksu_stub.o\n' >> fs/Makefile
-          echo "== 生成的桩 =="; cat fs/ksu_stub.c
-          echo "::warning::ksu_hide_setprocattr 用空桩顶替,对应的隐藏逻辑不会生效"
-          exit 0
-
-
       # ===== 启用 CONFIG_KPM（放宽版本门槛）=====
       # SukiSU 的 KPM 代码被 ksu.c 里的 #ifdef KSU_CAN_USE_KPM 包住，
       # 而该宏在 kernel_compat.h 里要求 >= 5.10，导致 4.14 上
@@ -1434,8 +1596,9 @@ jobs:
           # 1. 放宽 KSU_CAN_USE_KPM 的版本门槛
           KC="KernelSU/kernel/kernel_compat.h"
           if [ ! -f "$KC" ]; then
-            echo "[!] $KC 不存在，跳过"
-            exit 0
+            echo "[x] $KC 不存在，无法放宽 KSU_CAN_USE_KPM"
+            echo "    当前目录: $(pwd)"
+            exit 1
           fi
           echo "--- before ---"
           grep -n -B2 -A2 "KSU_CAN_USE_KPM" "$KC" | head -20
@@ -1462,7 +1625,16 @@ jobs:
           grep -E '^CONFIG_(KPM|KALLSYMS)' "$D" || true
           echo "===== done ====="
       # ===== 启用 CONFIG_KPM 结束 =====
-      # ===== Tune defconfig (deadline + BBR + fq) =====
+
+      # ===== Tune defconfig (deadline + BBR + fq + schedutil) =====
+      # 必须放在 Build Process 之前。本步骤同时负责修掉一个硬编译错误：
+      #   raphael_defconfig 里自带 CONFIG_CPU_FREQ_GOV_INTERACTIVE=y，
+      #   而 drivers/cpufreq/cpufreq_interactive.c 停留在旧 API，
+      #   clang18 + -Werror 下两处硬失败：
+      #     :1101 synchronize_sched() 隐式声明（4.14 已删除，改名 synchronize_rcu）
+      #     :1337 TRANSITION_LATENCY_LIMIT 未定义（4.14 已移除该宏）
+      #   不删掉这个选项，drivers/cpufreq 整个编译不过，CI 会报
+      #   "make: *** [Makefile:155: sub-make] Error 2"。
       - name: Tune defconfig (deadline + BBR + fq)
         shell: bash
         run: |
@@ -1548,29 +1720,28 @@ jobs:
             fi
           done
           echo "[OK] defconfig 调优断言全部通过"
-          echo "===== done ====="
-      # ===== Tune defconfig 结束 =====
 
-      - name: Verify KPROBES survived into out/.config
+      - name: Verify CONFIG_MODULES survived into out/.config
         shell: bash
         run: |
           # defconfig 里写了不代表最终 .config 里有：olddefconfig 会按依赖
-          # 重新计算，任何 depends 不满足都会把项悄悄丢掉。
+          # 重新计算。这里只确认 CONFIG_MODULES（port_hider 的 4 个 proto
+          # 指针 hook 不需要 KPROBES，所以不再检查 KPROBES）。
           set +e
           cd $GITHUB_WORKSPACE/device_kernel
           D="arch/${KERNEL_ARCH}/configs/${DEFCONFIG_NAME}"
           echo "== defconfig 断言 =="
-          for k in CONFIG_MODULES CONFIG_KPROBES CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL; do
+          for k in CONFIG_MODULES CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL; do
             grep -q "^${k}=y$" "$D" && echo "[OK] $k" || echo "[!] $k 不在 defconfig"
           done
 
           if [ -f out/.config ]; then
             echo "== out/.config 实际值 =="
             grep -E '^CONFIG_MODULES=|^CONFIG_KPROBES=|^CONFIG_KRETPROBES=|^CONFIG_KALLSYMS=|^CONFIG_KALLSYMS_ALL=|^# CONFIG_MODULES|^# CONFIG_KPROBES' out/.config || true
-            if grep -q '^CONFIG_KPROBES=y$' out/.config; then
-              echo "[OK] out/.config 里 KPROBES=y"
+            if grep -q '^CONFIG_MODULES=y$' out/.config; then
+              echo "[OK] out/.config 里 MODULES=y"
             else
-              echo "[x] out/.config 里没有 KPROBES=y —— sock_diag 旁路挡不住"
+              echo "[x] out/.config 里没有 MODULES=y"
               exit 1
             fi
           else
@@ -2349,17 +2520,6 @@ jobs:
               });
             }
 
-            /* ---------------- 读取已安装应用 ---------------- */
-            // 取 uid 的正确姿势：pm list packages -3 -U
-            //   -> package:com.foo uid:10316
-            // 一条命令全拿到，不需要 dumpsys。
-            //
-            // 为什么不用原来那套：
-            //   dumpsys package <pkg> 在 SELinux (u:r:ksu:s0, Enforcing) 下拿不到
-            //   package 服务的数据，输出为空，于是每个包都被当成 uid=0，
-            //   而 uid=0 不是合法应用 uid，会被过滤掉 —— 表现就是"读不到应用"。
-            //
-            // 兜底顺序：pm -U  ->  /data/system/packages.list  ->  cmd package list -U
             var APPS_SCRIPT = [
               "if pm list packages -3 -U 2>/dev/null | grep -q 'uid:'; then",
               "  pm list packages -3 -U 2>/dev/null | sed -n 's/^package:\\([^ ]*\\) uid:\\([0-9]*\\).*/@@A@@\\2|\\1/p'",
