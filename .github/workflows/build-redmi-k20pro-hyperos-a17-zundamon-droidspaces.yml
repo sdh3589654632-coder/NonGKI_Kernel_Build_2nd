@@ -1,4 +1,4 @@
-name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, Droidspaces, SukiSU Nova)
+name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, SukiSU Nova, Droidspaces)
 
 # [Nova 变体] 管理器由 BakaSU 改为 SukiSU Nova,其余沿用下面的包1配置
 # 包1: SUSFS 2.4.0 + NoMount
@@ -119,7 +119,7 @@ env:
 
 jobs:
   build-kernel:
-    name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, SukiSU Nova)
+    name: Build Xiaomi Redmi K20 Pro (HyperOS 4.0 A17, SukiSU Nova, Droidspaces)
     runs-on: ubuntu-24.04
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
@@ -161,81 +161,6 @@ jobs:
       - name: Patch for no-kprobe
         uses: ./.github/workflows/patch-no-kprobe
 
-      - name: Dump sucompat hook scripts and verify hook call sites
-        shell: bash
-        run: |
-          set +e
-          echo "===== /tmp/Patches 下与 hook 相关的脚本 ====="
-          ls -la /tmp/Patches 2>/dev/null
-          echo "----- susfs_inline_hook_patches.sh -----"
-          cat /tmp/Patches/susfs_inline_hook_patches.sh 2>/dev/null
-          echo "----- syscall_hook_patches.sh -----"
-          cat /tmp/Patches/syscall_hook_patches.sh 2>/dev/null
-
-          cd $GITHUB_WORKSPACE/device_kernel
-          echo ""
-          echo "===== 内核里是否真的调用了 sucompat 的几个 hook(而不只是声明) ====="
-          for sym in ksu_handle_execveat ksu_legacy_execve_sucompat ksu_handle_faccessat ksu_handle_stat ksu_handle_sys_reboot ksu_handle_newfstat_ret; do
-            echo "-- $sym --"
-            grep -rn "$sym" fs/exec.c fs/open.c fs/stat.c kernel/sys.c kernel/reboot.c 2>/dev/null
-          done
-          exit 0
-
-      - name: Diagnose KPM set_memory.h backport (read-only, KPM 仍关闭)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          echo "== 内核版本 =="
-          head -3 Makefile
-          echo "== include/linux/set_memory.h 是否存在 =="
-          if [ -f include/linux/set_memory.h ]; then
-            echo "[i] 已存在,official 指南说这种情况不需要回填补丁,KPM 这条路径本身没问题"
-            grep -n "set_memory_ro\|set_memory_rw\|set_memory_x\|set_memory_nx" include/linux/set_memory.h | head -20
-          else
-            echo "[!] 不存在,4.14 需要从 4.19 回填这个头文件,dry-run 一下这个补丁:"
-            P=/tmp/Patches/Patch/set_memory_to_49_and_low.patch
-            ls -la "$P" 2>/dev/null
-            if [ -f "$P" ]; then
-              patch -p1 --dry-run < "$P"
-              echo "exit code: $?"
-            else
-              echo "[!] 找不到 $P ,/tmp/Patches 下实际内容:"
-              find /tmp/Patches -iname "*set_memory*" 2>/dev/null
-            fi
-          fi
-          exit 0
-
-      - name: Diagnose set_memory real implementation vs generic stub (read-only)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          echo "== arch/arm64/include/asm/set_memory.h 是否存在 =="
-          ls -la arch/arm64/include/asm/set_memory.h 2>&1
-          [ -f arch/arm64/include/asm/set_memory.h ] && cat arch/arm64/include/asm/set_memory.h
-
-          echo "== arch/arm64/mm/pageattr.c 是否存在 =="
-          ls -la arch/arm64/mm/pageattr.c 2>&1
-          [ -f arch/arm64/mm/pageattr.c ] && echo "----- 内容 -----" && cat arch/arm64/mm/pageattr.c
-
-          echo "== arch/arm64/mm/Makefile 里有没有 pageattr =="
-          grep -n "pageattr" arch/arm64/mm/Makefile 2>/dev/null
-
-          echo "== Kconfig 里 ARCH_HAS_SET_MEMORY 相关 =="
-          grep -rn "ARCH_HAS_SET_MEMORY" arch/arm64/Kconfig mm/Kconfig 2>/dev/null
-
-          echo "== defconfig 里有没有打开 =="
-          grep -n "ARCH_HAS_SET_MEMORY\|DEBUG_SET_MODULE_RONX\|STRICT_KERNEL_RWX" arch/arm64/configs/${DEFCONFIG_NAME} 2>/dev/null
-
-          echo "== 这个内核的 PTE_RDONLY / PTE_WRITE / PTE_PXN 宏是否存在(搬运代码要依赖它们) =="
-          grep -rn "define PTE_RDONLY\|define PTE_WRITE\|define PTE_PXN" arch/arm64/include/asm/pgtable-prot.h 2>/dev/null
-
-          echo "== 谁在调用 include/linux/set_memory.h 里那几个空壳函数(KPM 用的入口) =="
-          grep -rln "set_memory_rw\|set_memory_ro\|set_memory_x(" drivers/kernelsu 2>/dev/null
-          exit 0
-
-      # ===== 本地修复开始 =====
       - name: Apply local SUSFS fixes (sleep-of-death + init race)
         shell: bash
         run: |
@@ -262,15 +187,6 @@ jobs:
           grep -rl 'susfs_extra_works_ready' KernelSU/kernel kernel security include 2>/dev/null | sed 's/^/    /' || true
           echo "=========================================="
       # ===== 本地修复结束 =====
-
-      - name: Check Nova remote branches
-        shell: bash
-        run: |
-          set +e
-          echo "== GitHub 上 SukiSU-Nova 的分支 =="
-          git ls-remote --heads https://github.com/SukiSU-Nova/SukiSU-Nova.git | sed 's#.*refs/heads/##'
-          echo "(需要其中有: ${KERNELSU_BRANCH})"
-          exit 0
 
       - name: Fix SUSFS defconfig lines
         shell: bash
@@ -378,45 +294,6 @@ jobs:
           echo "== 仍未解决的 .rej =="; find . -name "*.rej" -not -path "./.git/*"
           exit 0
 
-      - name: Dump Nova hook files (for adapting the local fix)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel/KernelSU/kernel
-          echo "===== hook/setuid_hook.c ====="; head -150 hook/setuid_hook.c
-          echo "===== Kconfig (KSU_LSM_SECURITY_HOOKS / SUSFS_INLINE_HOOK) ====="
-          grep -n -A12 "config KSU_LSM_SECURITY_HOOKS\|config KSU_SUSFS_INLINE_HOOK" Kconfig | head -60
-          echo "===== Makefile 里 lsm_hooks / manual / INLINE_HOOK 相关 ====="
-          grep -n "lsm_hooks\|manual\|INLINE_HOOK\|ultralegacy" Makefile hook/Makefile 2>/dev/null | head -30
-          echo "===== lsm_hooks_manual.c 外层条件 ====="
-          grep -n "^#if\|^#ifdef\|^#ifndef\|^#else\|^#endif\|ksu_hide_setprocattr" hook/lsm_hooks_manual.c | head -30
-          echo "===== ksu.c 里 susfs_extra_works 附近(Nova 自己是否已初始化) ====="
-          sed -n 290,340p ksu.c
-          echo "===== setuid_hook.c 被修补的位置附近 ====="
-          sed -n 1,6p hook/setuid_hook.c; echo ...; sed -n 44,64p hook/setuid_hook.c
-          echo "===== 谁调用 susfs_init / INIT_WORK(susfs_extra_works) / 置位 ready ====="
-          cd $GITHUB_WORKSPACE/device_kernel
-          grep -rn "susfs_init\b\|susfs_init(" KernelSU/kernel fs/susfs.c 2>/dev/null | head -20
-          grep -rn "INIT_WORK(&susfs_extra_works\|susfs_extra_works_ready" KernelSU/kernel fs 2>/dev/null | head -20
-          echo "===== 这个文件是不是被别的 .c include 进去的 ====="
-          grep -rn "setuid_hook" KernelSU/kernel --include=*.c --include=*.h --include=Makefile 2>/dev/null | head -10
-          exit 0
-
-      - name: Locate ksu_hide_setprocattr (link error)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          echo "== 内核里谁引用了它(调用点) =="
-          grep -rn "ksu_hide_setprocattr" . --include=*.c --include=*.h --include=*.patch -I 2>/dev/null | grep -v "^./out/" | head -20
-          echo "== Nova 自己有没有定义/声明 =="
-          grep -rn "ksu_hide_setprocattr" drivers/kernelsu 2>/dev/null | head -10
-          echo "== 补丁仓库和 /tmp/Patches 里谁带来的 =="
-          grep -rln "ksu_hide_setprocattr" NonGKI_Kernel_Patches /tmp/Patches 2>/dev/null | head -10
-          echo "== hooks.c 里 selinux_setprocattr 附近 =="
-          grep -n -B4 -A4 "ksu_hide_setprocattr" security/selinux/hooks.c | head -40
-          exit 0
-
       - name: Stub ksu_hide_setprocattr when KSU does not provide it
         shell: bash
         run: |
@@ -440,51 +317,6 @@ jobs:
           grep -q "ksu_stub.o" fs/Makefile || printf '\nobj-y += ksu_stub.o\n' >> fs/Makefile
           echo "== 生成的桩 =="; cat fs/ksu_stub.c
           echo "::warning::ksu_hide_setprocattr 用空桩顶替,对应的隐藏逻辑不会生效(经确认:Nova 的 LSM hook list 已经走同一个 inline 实现,这里顶掉的是重复调用)"
-          exit 0
-
-      - name: Dump pagemap_read (for manual SUS_MAP patch)
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          F=fs/proc/task_mmu.c
-          [ -f "$F.rej" ] || { echo "[i] task_mmu.c.rej 不存在,说明上一步已经补上了,不需要手工改"; exit 0; }
-          echo "== susfs_def.h 是否已被 include(前面成功的 hunk 之一) =="
-          grep -n "susfs_def.h" "$F"
-          echo "== SUSFS_IS_INODE_SUS_MAP 宏定义在哪 =="
-          grep -rn "define SUSFS_IS_INODE_SUS_MAP" include 2>/dev/null
-          echo "== pagemap_read 函数全文(行号) =="
-          awk '/^static ssize_t pagemap_read\(/{f=1} f{print NR": "$0} f && /^}/{c++; if(c==1) exit}' "$F"
-          echo "== 函数里有没有已声明的 vma 变量 =="
-          awk '/^static ssize_t pagemap_read\(/{f=1} f{print} f && /^}/{exit}' "$F" | grep -n "vm_area_struct \*vma\|struct vm_area_struct"
-          exit 0
-
-      - name: Diagnose SUSFS integration
-        shell: bash
-        run: |
-          set +e
-          cd $GITHUB_WORKSPACE/device_kernel
-          D=arch/arm64/configs/${DEFCONFIG_NAME}
-
-          echo "== KSU 目录 =="
-          ls -la drivers/kernelsu 2>&1 | head -30
-          ls drivers/kernelsu/extension 2>&1 | head -20
-
-          echo "== CONFIG_KSU_SUSFS 在哪里被定义(Kconfig) =="
-          grep -rn "config KSU_SUSFS" drivers/kernelsu fs init Kconfig* 2>/dev/null | head -20
-          echo "(上面为空 = 没有任何 Kconfig 定义它,defconfig 里的 CONFIG_KSU_SUSFS* 会被丢弃)"
-
-          echo "== defconfig 里的 KSU / SUSFS 行 =="
-          grep -n "KSU\|SUSFS\|KALLSYMS\|KPM" "$D" | head -40
-
-          echo "== 内核里的 susfs 文件 =="
-          find . -iname "*susfs*" -not -path "./.git/*" | head -30
-
-          echo "== 补丁残留 .rej / .orig =="
-          find . \( -name "*.rej" -o -name "*.orig" \) -not -path "./.git/*" | head -50
-          for f in $(find . -name "*.rej" -not -path "./.git/*" | head -20); do
-            echo "----- $f -----"; head -60 "$f"
-          done
           exit 0
 
       - name: Upload SUSFS reject files
@@ -1536,10 +1368,70 @@ jobs:
           echo "===== 完成 ====="
 
 
+      # ===== 修复 backlight 链接失败 =====
+      # 症状(云编译):
+      #   ld.lld: error: undefined symbol: backlight_device_unregister
+      #   >>> referenced by win_minmax.c
+      #   >>>               vmlinux.o:(sde_connector_destroy)
+      #   (同理 backlight_device_register / set_brightness / get_by_type /
+      #     backlight_register_notifier / backlight_unregister_notifier)
+      #
+      # 根因:
+      #   drivers/video/backlight/Kconfig 里 BACKLIGHT_CLASS_DEVICE 是
+      #       tristate "Lowlevel Backlight controls"
+      #       default m
+      #   而 raphael_defconfig 里根本没有这一行。干净目录从 defconfig 起跑
+      #   olddefconfig 时按 default m 补成 =m -> 只产出 backlight.ko,
+      #   vmlinux 里内建的 sde_connector / goodix_ts / dsi_panel
+      #   引用 backlight_device_* 时就全都是 undefined symbol。
+      #   本机之前能过,是因为 out/.config 里残留了历史值 =y;云编译是干净
+      #   目录 + 我们新打开了 CONFIG_MODULES,行为才暴露出来。
+      #
+      # 修法: 显式钉死 =y(先删掉可能的否定行,再追加),并一并确认
+      #       BACKLIGHT_LCD_SUPPORT。
       - name: Extra Kernel Options
+        shell: bash
         run: |
+          set +e
           cd $GITHUB_WORKSPACE/device_kernel
-          # Nothing
+          D="arch/${KERNEL_ARCH}/configs/${DEFCONFIG_NAME}"
+          echo "defconfig 路径: $D"
+          if [ ! -f "$D" ]; then
+            echo "[x] $D 不存在（检查 KERNEL_ARCH / DEFCONFIG_NAME）"
+            exit 1
+          fi
+
+          echo "===== before ====="
+          grep -nE 'BACKLIGHT' "$D" || echo "(没有任何 BACKLIGHT 行)"
+
+          # 1) 清掉已有的 BACKLIGHT_CLASS_DEVICE 行（=y / =m / 否定行都清）
+          sed -i '/^CONFIG_BACKLIGHT_CLASS_DEVICE=/d'              "$D"
+          sed -i '/^# CONFIG_BACKLIGHT_CLASS_DEVICE is not set$/d' "$D"
+          # 2) 钉死 =y
+          echo 'CONFIG_BACKLIGHT_CLASS_DEVICE=y' >> "$D"
+
+          # 3) BACKLIGHT_LCD_SUPPORT 确保没被关掉
+          sed -i '/^# CONFIG_BACKLIGHT_LCD_SUPPORT is not set$/d' "$D"
+          grep -q '^CONFIG_BACKLIGHT_LCD_SUPPORT=y$' "$D" || \
+            echo 'CONFIG_BACKLIGHT_LCD_SUPPORT=y' >> "$D"
+
+          echo "===== after ====="
+          grep -nE 'BACKLIGHT' "$D"
+
+          # 断言
+          if grep -q '^CONFIG_BACKLIGHT_CLASS_DEVICE=y$' "$D"; then
+            echo "[OK] CONFIG_BACKLIGHT_CLASS_DEVICE=y"
+          else
+            echo "[x] 写入失败"
+            exit 1
+          fi
+          if grep -q '^CONFIG_BACKLIGHT_LCD_SUPPORT=y$' "$D"; then
+            echo "[OK] CONFIG_BACKLIGHT_LCD_SUPPORT=y"
+          else
+            echo "[x] BACKLIGHT_LCD_SUPPORT 不是 y"
+            exit 1
+          fi
+          echo "===== Extra Kernel Options done ====="
 
       - name: Patch Kernel of Re:Kernel
         uses: ./.github/workflows/patch-rekernel
@@ -2520,6 +2412,17 @@ jobs:
               });
             }
 
+            /* ---------------- 读取已安装应用 ---------------- */
+            // 取 uid 的正确姿势：pm list packages -3 -U
+            //   -> package:com.foo uid:10316
+            // 一条命令全拿到，不需要 dumpsys。
+            //
+            // 为什么不用原来那套：
+            //   dumpsys package <pkg> 在 SELinux (u:r:ksu:s0, Enforcing) 下拿不到
+            //   package 服务的数据，输出为空，于是每个包都被当成 uid=0，
+            //   而 uid=0 不是合法应用 uid，会被过滤掉 —— 表现就是"读不到应用"。
+            //
+            // 兜底顺序：pm -U  ->  /data/system/packages.list  ->  cmd package list -U
             var APPS_SCRIPT = [
               "if pm list packages -3 -U 2>/dev/null | grep -q 'uid:'; then",
               "  pm list packages -3 -U 2>/dev/null | sed -n 's/^package:\\([^ ]*\\) uid:\\([0-9]*\\).*/@@A@@\\2|\\1/p'",
