@@ -387,10 +387,16 @@ jobs:
           #define SPH_MAX_UIDS 100
 
           /*
-           * 对目标应用，connect() 的目标被换成这个端口。
-           * 选 1 的原因：TCP/UDP 上肯定没人监听，且属于特权端口，
-           * 普通 App 无从"顺手"把它占掉，行为稳定。 */
-          #define SPH_SINK_PORT 1
+           * 对目标应用，connect() 直接返回 -ECONNREFUSED，
+           * 与"端口真的没人监听"时内核给的错误码完全一致。
+           *
+           * 旧做法是把目标端口改写成 1 再交给原函数，等它在 SYN_SENT
+           * 上超时。问题是：回环地址上的死端口由 netd/iptables 丢包还是
+           * 发 RST 因设备而异，实测这台机器回的是丢包，要等满 2 分钟
+           * TCP 超时（-ETIMEDOUT = 110），真实 App 会表现为卡死/ANR，
+           * 反而比"立刻被拒"更可疑。直接返回错误码：零延迟、零状态、
+           * 和端口空着时的观感一模一样。 */
+          #define SPH_CONNECT_ERR (-ECONNREFUSED)
 
           /* *hooked 返回实际挂上的 hook 数，方便验证 */
           int ksu_scene_port_hider_init(int *hooked);
@@ -440,8 +446,9 @@ jobs:
            *
            * 伪装策略
            * --------
-           * connect：把目标端口换成 SPH_SINK_PORT(1) 再交给原函数，
-           *          返回 ECONNREFUSED —— 与探测一个真空端口完全一样。
+           * connect：直接返回 -ECONNREFUSED，不建连接、不改端口、
+           *          不产生任何网络状态 —— 与探测一个真空端口完全一样。
+           * bind：   返回 -EADDRINUSE，与"端口真被占了"完全一样。
            * proc：   那一行整行不输出，App 看到的是"没人监听"，
            *          与真空端口在 /proc/net/tcp 里的表现完全一致。
            */
@@ -460,6 +467,7 @@ jobs:
           #include <linux/namei.h>
           #include <linux/fs.h>
           #include <linux/spinlock.h>
+          #include <linux/errno.h>
 
           #include <net/sock.h>
           #include <net/inet_sock.h>
@@ -642,21 +650,12 @@ jobs:
           	return true;
           }
 
-          /* 把端口换掉，地址本身用内核里已有的那份 */
-          static void sph_rewrite_port(struct sockaddr *uaddr, unsigned short new_port)
-          {
-          	if (uaddr->sa_family == AF_INET)
-          		((struct sockaddr_in *)uaddr)->sin_port = htons(new_port);
-          	else if (uaddr->sa_family == AF_INET6)
-          		((struct sockaddr_in6 *)uaddr)->sin6_port = htons(new_port);
-          }
-
           /*
-           * 四个协议实现共用同一套逻辑：判断是否需要重定向。
-           * 这里只改端口，地址结构本身是内核侧副本，可以安全就地改
-           * （tcp_v4_connect 等函数在返回前不会再读用户态那份）。
+           * 四个协议实现共用同一套判定：挡不挡这个 connect。
+           * 挡住时 hook 直接返回 -ECONNREFUSED，原函数根本不进 ——
+           * 不建 socket 状态、不发 SYN、不产生任何可观测痕迹。
            */
-          static bool sph_should_redirect(struct sockaddr *uaddr)
+          static bool sph_connect_should_deny(struct sockaddr *uaddr)
           {
           	if (!sph_proc_should_hide())
           		return false;
@@ -665,7 +664,6 @@ jobs:
           		return false;
 
           	atomic64_inc(&sph_hit_connect);
-          	sph_rewrite_port(uaddr, SPH_SINK_PORT);
           	return true;
           }
 
@@ -675,25 +673,33 @@ jobs:
 
           static int sph_tcp_v4_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
           {
-          	sph_should_redirect(uaddr);
+          	if (sph_connect_should_deny(uaddr))
+          		return SPH_CONNECT_ERR;
+
           	return orig_tcp_v4_connect(sk, uaddr, addr_len);
           }
 
           static int sph_ip4_dgram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
           {
-          	sph_should_redirect(uaddr);
+          	if (sph_connect_should_deny(uaddr))
+          		return SPH_CONNECT_ERR;
+
           	return orig_ip4_dgram_connect(sk, uaddr, addr_len);
           }
 
           static int sph_tcp_v6_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
           {
-          	sph_should_redirect(uaddr);
+          	if (sph_connect_should_deny(uaddr))
+          		return SPH_CONNECT_ERR;
+
           	return orig_tcp_v6_connect(sk, uaddr, addr_len);
           }
 
           static int sph_ip6_dgram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
           {
-          	sph_should_redirect(uaddr);
+          	if (sph_connect_should_deny(uaddr))
+          		return SPH_CONNECT_ERR;
+
           	return orig_ip6_dgram_connect(sk, uaddr, addr_len);
           }
 
@@ -941,7 +947,7 @@ jobs:
 
           	seq_printf(m, "abi: %d\n", SPH_ABI_VERSION);
           	seq_printf(m, "enabled: %d\n", sph_enabled);
-          	seq_printf(m, "sink_port: %d\n", SPH_SINK_PORT);
+          	seq_printf(m, "connect_err: %d\n", -SPH_CONNECT_ERR);
           	seq_printf(m, "port_count: %d\n", sph_port_count);
           	seq_printf(m, "ports: ");
           	for (i = 0; i < sph_port_count; i++)
@@ -1160,8 +1166,8 @@ jobs:
           	if (hooked)
           		*hooked = n;
 
-          	pr_info("scene_hider: ready, %d hooks, ports=%d sink=%d uid_count=%d\n",
-          		n, sph_port_count, SPH_SINK_PORT, sph_uid_count);
+          	pr_info("scene_hider: ready, %d hooks, ports=%d deny_connect=%d uid_count=%d\n",
+          		n, sph_port_count, -SPH_CONNECT_ERR, sph_uid_count);
           	return 0;
           }
 
@@ -2046,6 +2052,34 @@ jobs:
               white-space: nowrap;
             }
             .appitem .uid { font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; flex: none; }
+            /* 应用图标：先占位，取到后把 data URL 写进 src */
+            .appitem .ic {
+              width: 34px; height: 34px; flex: none;
+              border-radius: 8px;
+              background: var(--bg);
+              border: 1px solid var(--line);
+              object-fit: contain;
+              display: block;
+            }
+            .appitem .shr {
+              font-style: normal;
+              font-size: 10px; font-weight: 600;
+              color: #d08a00;
+              background: rgba(208,138,0,.12);
+              border: 1px solid rgba(208,138,0,.28);
+              border-radius: 4px;
+              padding: 0 4px; margin-left: 4px;
+              vertical-align: 1px;
+            }
+            .appitem .ic.ph {
+              color: var(--text-dim);
+              font-size: 15px; font-weight: 600;
+              display: flex; align-items: center; justify-content: center;
+              text-transform: uppercase;
+              background: linear-gradient(135deg, rgba(58,111,242,.10), rgba(58,111,242,.02));
+              border: 1px solid var(--line);
+              border-radius: 8px;
+            }
             .appitem.on { background: rgba(58,111,242,.07); }
             .appitem input { width: 19px; height: 19px; flex: none; accent-color: var(--accent); }
 
@@ -2101,7 +2135,7 @@ jobs:
               <div class="v" id="procHookState">—</div>
             </div>
             <div class="row">
-              <div class="k">黑洞端口</div>
+              <div class="k">拦截返回码</div>
               <div class="v" id="sinkState">—</div>
             </div>
             <div class="btns">
@@ -2287,7 +2321,7 @@ jobs:
                 if (!m) continue;
                 var k = m[1], v = m[2].trim();
                 if (k === "enabled") out.enabled = (v === "1" || v === "y" || v === "on" || v === "true");
-                else if (k === "sink_port") out.sink = parseInt(v, 10);
+                else if (k === "connect_err" || k === "sink_port") out.sink = parseInt(v, 10);
                 else if (k === "hit_connect" || k === "hits") out.hits = parseInt(v, 10);
                 else if (k === "hit_proc") out.hitProc = parseInt(v, 10);
                 else if (k === "proc_hooked") out.procHooked = parseInt(v, 10);
@@ -2413,7 +2447,10 @@ jobs:
             }
 
             /* ---------------- 读取已安装应用 ---------------- */
-            // 取 uid 的正确姿势：pm list packages -3 -U
+            // 取 uid：必须用【全量】pm list packages -U。
+            //   带 -3 只列第三方，系统应用（设置/权限控制器等）就补不到 uid，
+            //   而这些恰恰是最需要隐藏的；设备实测 444 个包，其中 75 个是
+            //   uid<10000 的共享 uid 系统应用（如 com.android.settings=1000）。
             //   -> package:com.foo uid:10316
             // 一条命令全拿到，不需要 dumpsys。
             //
@@ -2424,17 +2461,106 @@ jobs:
             //
             // 兜底顺序：pm -U  ->  /data/system/packages.list  ->  cmd package list -U
             var APPS_SCRIPT = [
-              "if pm list packages -3 -U 2>/dev/null | grep -q 'uid:'; then",
-              "  pm list packages -3 -U 2>/dev/null | sed -n 's/^package:\\([^ ]*\\) uid:\\([0-9]*\\).*/@@A@@\\2|\\1/p'",
-              "elif [ -r /data/system/packages.list ]; then",
-              "  while read -r name uid rest; do",
-              "    [ -n \"$name\" ] && [ -n \"$uid\" ] && echo \"@@A@@$uid|$name\"",
-              "  done < /data/system/packages.list",
-              "else",
-              "  cmd package list packages -3 -U 2>/dev/null | sed -n 's/^package:\\([^ ]*\\) uid:\\([0-9]*\\).*/@@A@@\\2|\\1/p'",
-              "fi",
+              "pm list packages -U 2>/dev/null | sed -n 's/^package:\\([^ ]*\\) uid:\\([0-9]*\\).*/@@A@@\\2|\\1/p'",
               "echo '@@END@@'"
             ].join("\n");
+
+            /* ---------------- 应用图标 ----------------
+               getPackagesInfo 不返回 apkPath，只能自己取：
+                 pm path <pkg>  ->  /data/app/.../base.apk
+                 toybox unzip -p <apk> <png>  ->  图标二进制
+                 base64  ->  data:image/png;base64,...
+               缓存到 iconCache，同一个包只取一次；取不到返回 null，
+               前端渲染字母占位。 */
+            var iconCache = {};
+            var iconPending = {};
+
+            var ICON_CANDIDATES = [
+              "res/mipmap-xxxhdpi-v4/ic_launcher.png",
+              "res/mipmap-xxxhdpi-v4/ic_launcher_round.png",
+              "res/mipmap-xxxhdpi-v4/app_icon.png",
+              "res/mipmap-xxxhdpi-v4/ic_app.png",
+              "res/mipmap-xxhdpi-v4/ic_launcher.png",
+              "res/mipmap-xxhdpi-v4/ic_launcher_round.png",
+              "res/mipmap-xhdpi-v4/ic_launcher.png",
+              "res/mipmap-hdpi-v4/ic_launcher.png",
+              "res/mipmap-mdpi-v4/ic_launcher.png",
+              "res/drawable-xxxhdpi-v4/ic_launcher.png",
+              "res/drawable-xxxhdpi-v4/ic_launcher_round.png",
+              "res/drawable-xxhdpi-v4/ic_launcher.png",
+              "res/drawable-xhdpi-v4/ic_launcher.png",
+              "res/drawable-hdpi-v4/ic_launcher.png",
+              "res/drawable-mdpi-v4/ic_launcher.png",
+              "res/drawable/ic_launcher.png",
+              "res/drawable/app_icon.png",
+              "res/drawable/ic_app.png"
+            ];
+
+            function buildIconScript(pkg) {
+              // 实测 Android 17：toybox 无 unzip；/system/bin/unzip + /system/bin/base64 可用
+              var UZ = "/system/bin/unzip";
+              var L = [];
+              L.push("pkg=" + shq(pkg));
+              L.push('apk=$(pm path "$pkg" 2>/dev/null | sed -n "s/^package://p" | head -n1)');
+              L.push('[ -n "$apk" ] || exit 3');
+              L.push('[ -r "$apk" ] || exit 4');
+              for (var i = 0; i < ICON_CANDIDATES.length; i++) {
+                var n = ICON_CANDIDATES[i];
+                L.push('if ' + UZ + ' -p "$apk" ' + shq(n) +
+                       ' 2>/dev/null | head -c 4 | od -An -tx1 | grep -q " 89 50 4e 47"; then');
+                L.push("  echo '@@ICON@@'");
+                L.push('  ' + UZ + ' -p "$apk" ' + shq(n) +
+                       ' 2>/dev/null | base64 -w0 2>/dev/null');
+                L.push("  echo");
+                L.push("  exit 0");
+                L.push("fi");
+              }
+              L.push("exit 5");
+              return L.join("\n");
+            }
+
+            function loadIcon(pkg) {
+              if (Object.prototype.hasOwnProperty.call(iconCache, pkg)) {
+                return Promise.resolve(iconCache[pkg]);
+              }
+              if (iconPending[pkg]) return iconPending[pkg];
+
+              iconPending[pkg] = exec(buildIconScript(pkg)).then(function (res) {
+                var txt = String(res.stdout || "");
+                var idx = txt.indexOf("@@ICON@@");
+                var url = null;
+                if (idx >= 0) {
+                  var b64 = txt.slice(idx + 8).replace(/[\r\n\s]+/g, "");
+                  if (b64.length > 64) url = "data:image/png;base64," + b64;
+                }
+                // 单张超过 ~220KB 就不缓存，避免内存爆掉
+                if (url && url.length > 220000) url = null;
+                iconCache[pkg] = url;
+                delete iconPending[pkg];
+                return url;
+              }).catch(function () {
+                iconCache[pkg] = null;
+                delete iconPending[pkg];
+                return null;
+              });
+              return iconPending[pkg];
+            }
+
+            /* 图标是异步来的，渲染完先把占位填上，再逐个回填 */
+            function fillIcons(items) {
+              for (var i = 0; i < items.length; i++) {
+                (function (el, pkg) {
+                  loadIcon(pkg).then(function (url) {
+                    if (!url || !el || !el.parentNode) return;
+                    var img = document.createElement("img");
+                    img.className = "ic";
+                    img.alt = "";
+                    img.src = url;
+                    el.parentNode.replaceChild(img, el);
+                  });
+                })(items[i], items[i].getAttribute("data-pkg"));
+              }
+            }
 
             function parseApps(text) {
               var out = [];
@@ -2448,32 +2574,76 @@ jobs:
                 if (bar < 0) continue;
                 var uid = parseInt(body.slice(0, bar), 10);
                 var pkg = body.slice(bar + 1).trim();
-                // uid 0/1000 是 system/adbd 之类共享进程，不是可勾选的普通应用
-                if (!pkg || !(uid >= 10000)) continue;
+                // 设备实测：系统应用大量共用 uid 1000/1001/1002，不能按 >=10000 一刀切，
+                // 否则设置、权限控制器这些系统应用全没了（而它们正是最该隐藏的）
+                if (!pkg || !(uid >= 1000)) continue;
                 if (seen[pkg]) continue;
                 seen[pkg] = 1;
-                out.push({ pkg: pkg, uid: uid, label: pkg });
+                out.push({ pkg: pkg, uid: uid, label: pkg, sys: uid < 10000 });
               }
               out.sort(function (a, b) { return a.pkg.localeCompare(b.pkg); });
               return out;
             }
 
-            /* 把 listPackages/getPackagesInfo 返回的对象数组归一成 {pkg,label,uid} */
+            /* ---------------- 应用列表数据 ----------------
+               listPackages(type) 返回的是【纯字符串数组】：
+                   ["com.a","com.b"]        <- 不是 JSONObject！
+               getPackagesInfo(namesJson) 才返回带应用名的对象：
+                   {packageName, versionName, versionCode,
+                    appLabel, isSystem, uid}
+               所以流程必须是：
+                   listPackages -> 包名数组
+                     -> getPackagesInfo(JSON.stringify(包名数组)) -> 应用名
+               以前直接对字符串取 o.packageName 得到 undefined，
+               listPackages 那条路 100% 拿到 0 条，最后退到 shell 只剩包名。 */
+
+            /* 字符串数组 -> [{pkg}] */
+            function normalizePkgNames(arr) {
+              var out = [];
+              if (!arr || typeof arr.length !== "number") return out;
+              for (var i = 0; i < arr.length; i++) {
+                var o = arr[i];
+                var pkg = (typeof o === "string") ? o.trim()
+                        : (o ? String(o.packageName || o.package || o.pkg || "").trim() : "");
+                if (!pkg) continue;
+                out.push({ pkg: pkg, uid: 0, label: "" });
+              }
+              return out;
+            }
+
+            /* getPackagesInfo 对象数组 -> [{pkg,label,uid}]（label 可能是空串） */
             function normalizePkgs(arr) {
               var out = [];
               if (!arr || typeof arr.length !== "number") return out;
               for (var i = 0; i < arr.length; i++) {
                 var o = arr[i];
                 if (!o) continue;
+                if (typeof o === "string") {
+                  var s = o.trim();
+                  if (s) out.push({ pkg: s, uid: 0, label: "" });
+                  continue;
+                }
                 var pkg = String(o.packageName || o.package || o.pkg || "").trim();
-                var uid = parseInt(o.uid != null ? o.uid : o.userId, 10);
                 if (!pkg) continue;
-                if (!(uid >= 10000)) continue;
-                var label = String(o.appLabel || o.label || pkg).trim() || pkg;
+                // getPackagesInfo 查不到包时只返回 {packageName, error}，
+                // 这种条目既没 appLabel 也没 uid，留着只会显示成包名
+                if (o.error) continue;
+                var uid = parseInt(o.uid != null ? o.uid : o.userId, 10);
+                if (isNaN(uid)) uid = 0;
+                var label = String(o.appLabel || o.label || "").trim();
+                if (!label) continue;          // 没应用名的同样丢掉，交给 shell 兜底
                 out.push({ pkg: pkg, uid: uid, label: label });
               }
-              out.sort(function (a, b) { return a.label.localeCompare(b.label) || (a.uid - b.uid); });
               return out;
+            }
+
+            /* 把 uid 补进 {pkg,label} 列表：uid 来自 shell / 已有数据 */
+            function mergeUid(base, uidMap) {
+              for (var i = 0; i < base.length; i++) {
+                var u = uidMap[base[i].pkg];
+                if (u && !base[i].uid) base[i].uid = u;
+              }
+              return base;
             }
 
             /* 记录每条取应用路径的结果，失败时直接显示出来，省得靠猜 */
@@ -2483,35 +2653,60 @@ jobs:
               $("appList").innerHTML = '<div class="empty">正在读取已安装应用…</div>';
               appsDiag = [];
 
-              /* 1) 先用管理器自己的包管理接口：同步、快、带应用名 */
+              /* 0) 先跑 shell 拿到【全量 uid + 包名】的底表，后面用来兜底和补 uid。
+                   这一步最可靠（不依赖 manager 内部缓存），且能给出真实 uid。 */
+              var shellP = exec(APPS_SCRIPT).then(function (res) {
+                var list = parseApps(res.stdout);
+                appsDiag.push("shell(pm -U): " + list.length + " 条, errno=" + res.errno);
+                return list;
+              }).catch(function (e) {
+                appsDiag.push("shell(pm -U) 失败: " + e);
+                return [];
+              });
+
+              /* 1) listPackages 拿到【包名数组】（SukiSU-Nova 返回的是字符串数组） */
               var raw = ksuSync("listPackages", 1);
               if (raw === null) raw = ksuSync("listPackages", "1");
-              var list = normalizePkgs(jsonParse(raw, null));
-              appsDiag.push("listPackages: " + (raw === null ? "null" : (list.length + " 条")));
-              if (list.length) {
-                apps = list;
-                renderApps();
-                return Promise.resolve();
+              var names = normalizePkgNames(jsonParse(raw, null));
+              appsDiag.push("listPackages: " + (raw === null ? "null" : (names.length + " 个包名")));
+
+              /* 2) 有包名就立刻用 getPackagesInfo 换应用名（这才是带 appLabel 的接口） */
+              if (names.length) {
+                var nameArr = [];
+                for (var k = 0; k < names.length; k++) nameArr.push(names[k].pkg);
+                var infoRaw = ksuSync("getPackagesInfo", JSON.stringify(nameArr));
+                var infoList = normalizePkgs(jsonParse(infoRaw, null));
+                appsDiag.push("getPackagesInfo: " + (infoRaw === null ? "null" : (infoList.length + " 条")));
+                if (infoList.length) {
+                  // 用 info 里的 appLabel，info 没给 uid 的保留 0 等后面补
+                  apps = infoList.filter(function (x) { return x.uid >= 1000 || x.uid === 0; });
+                  if (!apps.length) apps = infoList;
+                  // 过滤掉包已经不存在的
+                  apps = apps.filter(function (x) { return !!x.pkg; });
+                  apps.sort(function (a, b) {
+                    var la = a.label || a.pkg, lb = b.label || b.pkg;
+                    return la.localeCompare(lb) || (a.uid - b.uid);
+                  });
+                  // 用 shell 补 uid（getPackagesInfo 一般会给，但不保证）
+                  if (!apps.length || apps.some(function (x) { return !x.uid; })) {
+                    return exec(APPS_SCRIPT).then(function (res) {
+                      var uidMap = {};
+                      var sl = parseApps(res.stdout);
+                      for (var q = 0; q < sl.length; q++) uidMap[sl[q].pkg] = sl[q].uid;
+                      apps = mergeUid(apps, uidMap);
+                      apps = apps.filter(function (x) { return x.uid >= 1000; });
+                      appsDiag.push("shell 补 uid: " + apps.length + " 条");
+                      renderApps();
+                    }).catch(function () { renderApps(); });
+                  }
+                  renderApps();
+                  return Promise.resolve();
+                }
               }
 
-              /* 2) 退到 getPackagesInfo（需要先有包名清单） */
-              var infoRaw = ksuSync("getPackagesInfo", JSON.stringify([]));
-              var infoList = normalizePkgs(jsonParse(infoRaw, null));
-              appsDiag.push("getPackagesInfo: " + (infoRaw === null ? "null" : (infoList.length + " 条")));
-              if (infoList.length) {
-                apps = infoList;
-                renderApps();
-                return Promise.resolve();
-              }
-
-              /* 3) 最后退到 shell */
-              return exec(APPS_SCRIPT).then(function (res) {
-                apps = parseApps(res.stdout);
-                var rawLines = String(res.stdout || "").split("\n").filter(function (l) {
-                  return l.indexOf("@@A@@") === 0;
-                }).length;
-                appsDiag.push("shell(pm -U): 原始 " + rawLines + " 行, 有效 " + apps.length +
-                              ", errno=" + res.errno);
+              /* 3) 退回 shell 底表（此时至少有 uid + 包名） */
+              return shellP.then(function (base) {
+                apps = base;
                 if (!apps.length) {
                   var hint = (res.stderr || "").trim();
                   $("appList").innerHTML = '<div class="empty">没读到应用。<br><code>' +
@@ -2520,6 +2715,10 @@ jobs:
                     '</div>';
                   banner("应用列表为空，已列出每条路径的结果", "warn");
                   return;
+                }
+                // shell 只在只有包名时启用，label 先用包名，避免空白
+                for (var z = 0; z < apps.length; z++) {
+                  if (!apps[z].label) apps[z].label = apps[z].pkg;
                 }
                 renderApps();
               }).catch(function (e) {
@@ -2532,6 +2731,15 @@ jobs:
               var q = String($("appSearch").value || "").trim().toLowerCase();
               var frag = [];
               var shown = 0;
+
+              /* 先统计每个 uid 被几个包共用：Android 上 system/phone/bluetooth 等
+                 共享 uid 下往往挂着一串系统应用，勾选会连带隐藏全部，必须提示 */
+              var uidCount = {};
+              for (var uc = 0; uc < apps.length; uc++) {
+                var ku = apps[uc].uid;
+                if (!ku) continue;
+                uidCount[ku] = (uidCount[ku] || 0) + 1;
+              }
               for (var i = 0; i < apps.length; i++) {
                 var a = apps[i];
                 if (q) {
@@ -2540,11 +2748,18 @@ jobs:
                 }
                 shown++;
                 var on = selected[a.uid] ? true : false;
+                var lbl = a.label || a.pkg;
+                var initial = escapeHtml(String(lbl).trim().charAt(0) || "?");
+                // 共享 uid 提示：同一个 uid 被 N 个包共用时，勾选会连带影响全部
+                var shared = (uidCount[a.uid] > 1) ? uidCount[a.uid] : 0;
                 frag.push(
                   '<label class="appitem' + (on ? " on" : "") + '" data-uid="' + a.uid + '">' +
                     '<input type="checkbox" ' + (on ? "checked" : "") +
                            ' data-uid="' + a.uid + '" data-pkg="' + escapeAttr(a.pkg) + '" />' +
-                    '<span class="nm"><b>' + escapeHtml(a.label) + '</b><i>' + escapeHtml(a.pkg) + '</i></span>' +
+                    '<span class="ic ph" data-pkg="' + escapeAttr(a.pkg) + '">' + initial + '</span>' +
+                    '<span class="nm"><b>' + escapeHtml(lbl) + '</b><i>' + escapeHtml(a.pkg) +
+                      (shared ? ' <em class="shr">同uid ' + shared + '个</em>' : '') +
+                    '</i></span>' +
                     '<span class="uid">' + a.uid + '</span>' +
                   '</label>'
                 );
@@ -2559,6 +2774,7 @@ jobs:
               }
               box.innerHTML = frag.join("");
               bindAppTicks();
+              fillIcons(box.querySelectorAll(".appitem .ic.ph"));
             }
 
             function bindAppTicks() {
