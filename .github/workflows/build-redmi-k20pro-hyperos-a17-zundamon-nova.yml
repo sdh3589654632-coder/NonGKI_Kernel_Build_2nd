@@ -45,15 +45,10 @@ env:
   DEFCONFIG_ORIGIN_IMAGE: ""
   DEFCONFIG_FROM_BOOT: false
 
-  # 原 BakaSU 固定版本(保留备查,AUTO_GET=true 时不会使用):
-  #   KERNELSU_SOURCE : "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/tags/v4.2.0-rc3/kernel/setup.sh"
-  #   KERNELSU_BRANCH : "v4.2.0-rc3"
-  # 改用 manual:直接 git clone 指定分支,分支不存在会直接报错,
-  # 不再走 setup.sh(setup.sh 对不存在的分支只会静默留在默认分支)
-  # 官方集成指南:非 GKI 手动 hook 用 builtin-new(main 是 kprobe/tracepoint 分支,面向 GKI)
-  # 若 GitHub 上没有 builtin-new,把 KERNELSU_SOURCE 换成官方仓库:
-  #   https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
+  # 4.14 继续使用 Nova 的 Non-GKI 分支；build-ready 从 GitHub 完整克隆，
+  # 再从官方源快进到新版，保留原分支和本地补丁所需的代码布局。
   KERNELSU_SOURCE : "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+  KERNELSU_UPSTREAM : "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git"
   KERNELSU_BRANCH : "builtin-new"
 
   KERNELSU_AUTO_GET : "false"
@@ -154,6 +149,37 @@ jobs:
 
       - name: Get necessary tools
         uses: ./.github/workflows/build-ready
+
+      - name: Update built-in SukiSU Nova (4.14)
+        shell: bash
+        working-directory: device_kernel/KernelSU
+        run: |
+          set -euo pipefail
+          [[ "$KERNEL_VERSION" == 4.14 && "$(git branch --show-current)" == "$KERNELSU_BRANCH" ]] || {
+            echo '::error::需要 Linux 4.14 和指定的 Nova 内置分支'; exit 1;
+          }
+          before=$(git rev-parse HEAD)
+          if timeout 90s git fetch --no-tags "$KERNELSU_UPSTREAM" "refs/heads/$KERNELSU_BRANCH"; then
+            git merge --ff-only FETCH_HEAD
+          else
+            echo "::warning::Nova 官方源不可用，本次使用 GitHub 的 $KERNELSU_BRANCH，未从官方源升级源码"
+          fi
+          test -f kernel/ksu.c && test -f kernel/Makefile || {
+            echo '::error::Nova 源码布局与当前 4.14 工作流不兼容'; exit 1;
+          }
+          echo "Nova $KERNELSU_BRANCH: $before -> $(git rev-parse HEAD)"
+
+          # 仅迁移旧 builtin-new 的计数规则；新版自带的版本逻辑保持不变。
+          # 与 Nova main 的 kernel/Kbuild 和 manager/build.gradle.kts 一致，
+          # 用完整的 origin/main 计数，避免 API 限流时退回固定值 41000。
+          if grep -Eq '^VERSION_OFFSET[[:space:]]*:= 4001$' kernel/Makefile; then
+            [[ "$(git rev-parse --is-shallow-repository)" == false ]] || git fetch --unshallow origin
+            count=$(git rev-list --count refs/remotes/origin/main)
+            version=$((30000 + count + 996))
+            sed -i -E "s/^KSU_VERSION[[:space:]]*:=.*/KSU_VERSION := $version/" kernel/Makefile
+            grep -Fx "KSU_VERSION := $version" kernel/Makefile
+            echo "Nova main: $(git rev-parse --short=8 origin/main), commits=$count"
+          fi
 
       - name: Patch Kernel of SUSFS
         uses: ./.github/workflows/patch-susfs
