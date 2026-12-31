@@ -155,8 +155,8 @@ jobs:
         working-directory: device_kernel/KernelSU
         run: |
           set -euo pipefail
-          [[ "$KERNEL_VERSION" == 4.14 && "$(git branch --show-current)" == "$KERNELSU_BRANCH" ]] || {
-            echo '::error::需要 Linux 4.14 和指定的 Nova 内置分支'; exit 1;
+          [[ "$KERNEL_VERSION" == 4.14 && "$KERNELSU_BRANCH" == builtin-new && "$(git branch --show-current)" == builtin-new ]] || {
+            echo '::error::Linux 4.14 只允许使用 Nova builtin-new'; exit 1;
           }
           before=$(git rev-parse HEAD)
           if timeout 90s git fetch --no-tags "$KERNELSU_UPSTREAM" "refs/heads/$KERNELSU_BRANCH"; then
@@ -180,6 +180,106 @@ jobs:
             grep -Fx "KSU_VERSION := $version" kernel/Makefile
             echo "Nova main: $(git rev-parse --short=8 origin/main), commits=$count"
           fi
+
+      - name: Backport Nova UAPI 7 to builtin-new (4.14)
+        shell: bash
+        working-directory: device_kernel/KernelSU
+        run: |
+          set -euo pipefail
+          # 只读取上游 #4067 的接口和策略实现，不切换分支或替换整个内核目录。
+          python3 - <<'PY'
+          import re, subprocess
+          from pathlib import Path
+
+          rev = '61ccef57929f51c58d4cc4ba1c839ca5a416c069'
+          root = Path('kernel')
+          header = root / 'include/uapi/supercall.h'
+          dispatch = root / 'supercall/dispatch.c'
+          h, d = header.read_text(), dispatch.read_text()
+          commands = ('GET_UID_POLICY_SNAPSHOT', 'GET_UID_POLICY_EVENT_FD')
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit('::error::Nova UAPI: ' + message)
+
+          def once(text, old, new):
+              require(text.count(old) == 1, '源码锚点不唯一或缺失: ' + old.splitlines()[0])
+              return text.replace(old, new, 1)
+
+          def snippet(text, start, stop):
+              i = text.index(start)
+              return text[i:text.index(stop, i)]
+
+          def upstream(path):
+              return subprocess.check_output(['git', 'show', rev + ':' + path]).decode('utf-8-sig')
+
+          def verify(header_text, table):
+              for cmd in commands:
+                  symbol = 'KSU_IOCTL_' + cmd
+                  require(symbol in header_text and re.search(r'\.cmd\s*=\s*' + symbol + r'\b', table), '缺少 ' + symbol)
+
+          versions = re.findall(r'\bKERNEL_SU_UAPI_VERSION\s+(?:=\s*)?(\d+)\b', h)
+          require(len(versions) == 1, '无法确定当前协议版本')
+          if int(versions[0]) >= 7:
+              verify(h, d)
+              print('Nova builtin-new: 原生 UAPI ' + versions[0] + '，无需回移')
+              raise SystemExit(0)
+          require(versions == ['6'], '仅支持从 UAPI 6 回移')
+          require(not (root / 'policy/uid_policy.c').exists() and not (root / 'policy/uid_policy.h').exists(), '已有部分实现，停止以免覆盖')
+          if subprocess.run(['git', 'cat-file', '-e', rev + '^{commit}'], stderr=subprocess.DEVNULL).returncode:
+              subprocess.run(['git', 'fetch', '--no-tags', 'origin', rev], check=True)
+
+          # 保留旧版头文件其余 ABI，仅引入新增结构和 ioctl 24、25。
+          api = upstream('uapi/supercall.h')
+          structs = snippet(api, '/* UID grants do not include', '/*\n * Batch kernel image')
+          defs = snippet(api, 'static const __u32 KSU_IOCTL_GET_UID_POLICY_SNAPSHOT', '// Other IOCTL command definitions')
+          marker = '// Other IOCTL command definitions'
+          h = once(h, marker, structs + defs + marker)
+          table = upstream('kernel/supercall/dispatch.c')
+          entries = snippet(table, '    {\n        .cmd = KSU_IOCTL_GET_UID_POLICY_SNAPSHOT,', '    {\n        .cmd = KSU_IOCTL_SET_SPOOF_VERSION,')
+          require(entries.count('.perm_check = manager_or_root') == 2, '策略接口权限不匹配')
+          anchor = 'static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {\n'
+          d = once(d, anchor, anchor + entries)
+
+          # builtin-new 合并编译：先加载声明和快照函数，再加载事件 fd 实现。
+          unity = (root / 'ksu.c').read_text()
+          unity = once(unity, '#include "policy/allowlist.h"', '#include "policy/allowlist.h"\n#include "policy/uid_policy.h"')
+          unity = once(unity, '#include "policy/allowlist.c"', '#include "policy/allowlist.c"\n#include "policy/uid_policy.c"')
+          events = upstream('kernel/policy/uid_policy.c')
+          events = re.sub(r'^#include "(?:policy/allowlist|policy/uid_policy|uapi/supercall)\.h"\n', '', events, flags=re.M)
+          events = events.replace('__poll_t', 'unsigned int').replace('EPOLLIN', 'POLLIN').replace('EPOLLRDNORM', 'POLLRDNORM')
+
+          # 配置写入、清理、管理器变更与快照共用锁；解锁后唤醒读取者。
+          src = upstream('kernel/policy/allowlist.c')
+          a = (root / 'policy/allowlist.c').read_text()
+          a = once(a, 'static DEFINE_MUTEX(allowlist_mutex);', '')
+          a = a.replace('allowlist_mutex', 'ksu_uid_policy_mutex')
+          helpers = snippet(src, 'static bool uid_policy_allow_su(', 'static bool profile_valid(')
+          snapshot = snippet(src, 'int ksu_get_uid_policy_snapshot(', 'void ksu_put_app_profile(')
+          a = once(a, 'static bool profile_valid(', helpers + snapshot + 'static bool profile_valid(')
+          a = once(a, 'int result = 0;', 'int result = 0;\n\tbool changed = false;')
+          replace = 'hlist_replace_rcu(&p->list, &np->list);'
+          a = once(a, replace, snippet(src, 'changed = profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID &&', replace) + replace)
+          a = once(a, snippet(a, '++allow_list_count;', '\n}'), snippet(src, '++allow_list_count;', '\n}'))
+          tail = 'mutex_unlock(&ksu_uid_policy_mutex);\n\n\tif (modified) {'
+          a = once(a, tail, 'if (modified)\n\t\tksu_uid_policy_changed();\n\t' + tail + '\n\t\tksu_uid_policy_notify();')
+          m = (root / 'manager/manager_identity.h').read_text()
+          setter = 'void ksu_set_manager_appid(uid_t appid)'
+          m = once(m, snippet(m, setter, '\n}'), snippet(upstream('kernel/manager/throne_tracker.c'), setter, '\n}'))
+          m = once(m, 'ksu_manager_appid = KSU_INVALID_APPID;', 'ksu_set_manager_appid(KSU_INVALID_APPID);')
+          m = m.replace('return ksu_manager_appid', 'return READ_ONCE(ksu_manager_appid)')
+
+          verify(h, d)
+          for fn in ('ksu_uid_policy_get_snapshot', 'ksu_uid_policy_get_event_fd'):
+              require('int ' + fn + '(' in events and '.handler = ' + fn in entries, '未接入 ' + fn)
+          files = {'policy/uid_policy.h': upstream('kernel/policy/uid_policy.h'), 'policy/uid_policy.c': events,
+                   'policy/allowlist.c': a, 'manager/manager_identity.h': m, 'ksu.c': unity, 'supercall/dispatch.c': d}
+          h = once(h, '#define KERNEL_SU_UAPI_VERSION 6', '#define KERNEL_SU_UAPI_VERSION 7')
+          for path, text in files.items():
+              (root / path).write_text(text)
+          header.write_text(h)
+          print('Nova builtin-new: UAPI 6 -> 7 (UID policy snapshot + event fd, ' + rev[:12] + ')')
+          PY
 
       - name: Patch Kernel of SUSFS
         uses: ./.github/workflows/patch-susfs
